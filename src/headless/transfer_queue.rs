@@ -34,6 +34,19 @@ pub struct TransferJob {
     pub state: TransferState,
 }
 
+impl TransferJob {
+    /// The source and destination paths, in the order the transfer engine
+    /// expects them: a copy always receives the path it reads first. For an
+    /// upload that is `local` then `remote`; for a download the remote file is
+    /// the source, so `remote` comes first.
+    pub fn endpoints(&self) -> (&str, &str) {
+        match self.direction {
+            TransferDirection::Upload => (&self.local, &self.remote),
+            TransferDirection::Download => (&self.remote, &self.local),
+        }
+    }
+}
+
 /// An ordered list of jobs with a cap on how many may run at once.
 #[derive(Clone, Debug)]
 pub struct TransferQueue {
@@ -235,6 +248,29 @@ mod tests {
         queue.start(third).unwrap();
         assert_eq!(queue.active_count(), 2);
         assert!(queue.next_schedulable().is_empty());
+    }
+
+    #[test]
+    fn a_job_names_its_source_before_its_destination() {
+        let mut queue = TransferQueue::new(1);
+        let upload = queue.enqueue(
+            TransferDirection::Upload,
+            "/home/me/report.txt".into(),
+            "/srv/report.txt".into(),
+        );
+        let download = queue.enqueue(
+            TransferDirection::Download,
+            "/home/me/report.txt".into(),
+            "/srv/report.txt".into(),
+        );
+        assert_eq!(
+            queue.get(upload).unwrap().endpoints(),
+            ("/home/me/report.txt", "/srv/report.txt")
+        );
+        assert_eq!(
+            queue.get(download).unwrap().endpoints(),
+            ("/srv/report.txt", "/home/me/report.txt")
+        );
     }
 
     #[test]

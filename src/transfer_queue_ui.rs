@@ -171,14 +171,18 @@ impl TransferManager {
         let Some(meta) = self.meta.borrow().get(&id).cloned() else {
             return;
         };
-        let (local, remote, direction) = {
+        let (from, to, upload) = {
             let queue = self.queue.borrow();
             let Some(job) = queue.get(id) else {
                 return;
             };
-            (job.local.clone(), job.remote.clone(), job.direction)
+            let (from, to) = job.endpoints();
+            (
+                from.to_string(),
+                to.to_string(),
+                job.direction == TransferDirection::Upload,
+            )
         };
-        let upload = direction == TransferDirection::Upload;
         let cancel = meta.cancel.clone();
         cancel.store(false, Ordering::SeqCst);
         let connection = meta.connection;
@@ -188,8 +192,7 @@ impl TransferManager {
         let shared_queue = crate::Sendable(self.queue.clone());
         let shared_manager = crate::Sendable(manager());
         std::thread::spawn(move || {
-            let result =
-                remote_files::transfer(&connection, upload, is_dir, &local, &remote, &cancel);
+            let result = remote_files::transfer(&connection, upload, is_dir, &from, &to, &cancel);
             crate::run_on_main(move || {
                 // Keep the shared Rc<RefCell<TransferQueue>> with the callback:
                 // it is only borrowed again once we are back on the main thread.
