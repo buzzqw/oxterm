@@ -79,10 +79,21 @@ jobs:
               --notes "$NOTES" \
               --prerelease
           fi
-          gh release upload latest \
-            oxterm-latest-linux-x86_64 \
-            oxterm-broker-latest-linux-x86_64 \
-            oxterm-askpass-latest-linux-x86_64 \
-            oxterm-latest-linux-x86_64.tar.gz \
-            SHA256SUMS \
-            --clobber
+          # Replacing the existing assets occasionally fails with a transient
+          # GitHub 502 on the assets endpoint, so retry the upload with backoff
+          # before giving up on the whole publish.
+          for attempt in 1 2 3 4 5; do
+            if gh release upload latest \
+              oxterm-latest-linux-x86_64 \
+              oxterm-broker-latest-linux-x86_64 \
+              oxterm-askpass-latest-linux-x86_64 \
+              oxterm-latest-linux-x86_64.tar.gz \
+              SHA256SUMS \
+              --clobber; then
+              exit 0
+            fi
+            echo "release upload failed (attempt ${attempt}), retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          echo "release upload failed after 5 attempts" >&2
+          exit 1
