@@ -37,9 +37,6 @@ impl Default for TotpParams {
     }
 }
 
-// `as_chunks` would be nicer, but it needs Rust 1.88 and this crate does not
-// declare a minimum toolchain that high yet.
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn sha1(message: &[u8]) -> [u8; 20] {
     let mut state: [u32; 5] = [
         0x6745_2301,
@@ -48,9 +45,9 @@ fn sha1(message: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    for chunk in pad(message, BLOCK_64, 8).chunks_exact(BLOCK_64) {
+    for chunk in pad(message, BLOCK_64, 8).as_chunks::<BLOCK_64>().0 {
         let mut words = [0u32; 80];
-        for (word, bytes) in words.iter_mut().zip(chunk.chunks_exact(4)) {
+        for (word, bytes) in words.iter_mut().zip(chunk.as_chunks::<4>().0) {
             *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
         for i in 16..80 {
@@ -81,7 +78,7 @@ fn sha1(message: &[u8]) -> [u8; 20] {
         }
     }
     let mut digest = [0u8; 20];
-    for (bytes, word) in digest.chunks_exact_mut(4).zip(state) {
+    for (bytes, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         bytes.copy_from_slice(&word.to_be_bytes());
     }
     digest
