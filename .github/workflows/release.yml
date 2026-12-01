@@ -86,6 +86,17 @@ jobs:
         run: |
           gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --generate-notes --title "Oxterm ${RELEASE_TAG#v}"
-          gh release upload "$RELEASE_TAG" \
-            oxterm-*.tar.gz oxterm-*-linux-x86_64 SHA256SUMS \
-            --clobber
+          # Replacing existing assets occasionally fails with a transient
+          # GitHub 502 on the assets endpoint, so retry the upload with backoff
+          # before giving up on the whole release.
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$RELEASE_TAG" \
+              oxterm-*.tar.gz oxterm-*-linux-x86_64 SHA256SUMS \
+              --clobber; then
+              exit 0
+            fi
+            echo "release upload failed (attempt ${attempt}), retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          echo "release upload failed after 5 attempts" >&2
+          exit 1
