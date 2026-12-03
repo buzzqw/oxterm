@@ -133,6 +133,11 @@ cd oxterm
 ./install.sh
 ```
 
+**Use Oxterm as the default terminal**: both installers also register it with the desktop.
+
+- **XFCE**: pick *Oxterm* in *Settings → Preferred Applications → Utilities → Terminal Emulator*. If you choose it via "Other…" instead, enter the command as `oxterm -e "%s"`: without `-e` the launched command is taken as a start directory and fails with `not a directory`.
+- **Other desktops** (`xdg-terminal-exec`, GNOME, KDE): the desktop entry declares `-e`, `--title` and `--working-directory`, so apps with `Terminal=true` launch correctly.
+
 ---
 
 ## Keyboard Shortcuts Cheat Sheet
