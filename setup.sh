@@ -74,6 +74,15 @@ sed "s|^Exec=oxterm|Exec=${PREFIX}/bin/oxterm|" \
     "${ROOT_DIR}/packaging/oxterm.desktop" > "${desktop_dir}/oxterm.desktop"
 chmod 0644 "${desktop_dir}/oxterm.desktop"
 
+# XFCE "Preferred Applications > Terminal Emulator" entry (needs the -e flag,
+# otherwise the command is taken as a start directory). Under a non-default
+# PREFIX XFCE only finds it if XDG_DATA_DIRS includes ${PREFIX}/share.
+helper_dir="${PREFIX}/share/xfce4/helpers"
+install -d "${helper_dir}"
+sed "s|oxterm|${PREFIX}/bin/oxterm|g; s|^Icon=.*|Icon=oxterm|; s|^Name=.*|Name=Oxterm|" \
+    "${ROOT_DIR}/packaging/oxterm-xfce-helper.desktop" > "${helper_dir}/oxterm.desktop"
+chmod 0644 "${helper_dir}/oxterm.desktop"
+
 install -Dm644 "${ROOT_DIR}/manual.md" "${PREFIX}/share/doc/oxterm/manual.md"
 install -Dm644 "${ROOT_DIR}/docs/settings.md" "${PREFIX}/share/doc/oxterm/settings.md"
 install -Dm644 "${ROOT_DIR}/docs/compatibility.md" "${PREFIX}/share/doc/oxterm/compatibility.md"

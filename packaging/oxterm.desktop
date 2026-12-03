@@ -9,4 +9,7 @@ Type=Application
 Keywords=terminal;shell;console;ssh;notes;
 Categories=System;TerminalEmulator;
 StartupWMClass=Oxterm
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title
+X-TerminalArgDir=--working-directory
 MimeType=inode/directory;

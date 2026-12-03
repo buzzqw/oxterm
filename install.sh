@@ -81,6 +81,8 @@ install_file 0755 "${SOURCE_BROKER}" "${INSTALL_BROKER}"
 install_file 0755 "${SOURCE_ASKPASS}" "${INSTALL_ASKPASS}"
 install_file 0644 "${ROOT_DIR}/packaging/oxterm.svg" "${INSTALL_ICON}"
 install_file 0644 "${ROOT_DIR}/packaging/oxterm.desktop" "${INSTALL_DESKTOP}"
+# XFCE helper: lets "Preferred Applications > Terminal Emulator" pick Oxterm with the right -e flag.
+install_file 0644 "${ROOT_DIR}/packaging/oxterm-xfce-helper.desktop" "/usr/share/xfce4/helpers/oxterm.desktop"
 install_file 0644 "${ROOT_DIR}/manual.md" "/usr/share/doc/oxterm/manual.md"
 install_file 0644 "${ROOT_DIR}/docs/settings.md" "/usr/share/doc/oxterm/settings.md"
 install_file 0644 "${ROOT_DIR}/docs/compatibility.md" "/usr/share/doc/oxterm/compatibility.md"
