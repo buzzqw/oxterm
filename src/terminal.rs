@@ -1707,9 +1707,8 @@ impl TerminalBox {
         *self.imp().sticky_header.borrow_mut() = Some(sticky);
         *self.imp().sticky_label.borrow_mut() = Some(sticky_label);
 
-        // Scrollbar marks: a thin pass-through strip over the scrollbar that
-        // shows where commands (and their failures) are. Pass-through keeps
-        // the real scrollbar draggable underneath.
+        // Scrollbar marks: a thin strip over the scrollbar that shows where
+        // commands (and their failures) are.
         let scrollbar_marks = gtk::DrawingArea::new();
         scrollbar_marks.set_size_request(10, 1);
         scrollbar_marks.set_hexpand(false);
@@ -1718,6 +1717,26 @@ impl TerminalBox {
         scrollbar_marks.set_valign(gtk::Align::Fill);
         scrollbar_marks.set_no_show_all(true);
         scrollbar_marks.hide();
+        // GTK 3 keeps delivering pointer events to an overlay child even when
+        // it is marked as pass-through, so a plain strip covering the
+        // scrollbar swallowed every click and drag aimed at it: the thumb
+        // could not be grabbed. Give the strip its own window (transparent to
+        // the scrollbar below) and an empty input shape, so the pointer
+        // reaches the scrolled window underneath. The shape must be applied
+        // after the window is mapped; setting it on realize is overwritten by
+        // GTK's own mapping. On a backend without input shapes, leave the
+        // marks out rather than making the scrollbar unusable.
+        let input_shapes = gdk::Display::default()
+            .map(|display| display.supports_input_shapes())
+            .unwrap_or(false);
+        if input_shapes {
+            scrollbar_marks.set_has_window(true);
+            scrollbar_marks.connect_map(|area| {
+                if let Some(window) = area.window() {
+                    window.input_shape_combine_region(&cairo::Region::create(), 0, 0);
+                }
+            });
+        }
         {
             let weak = crate::SendWeak::new(self);
             scrollbar_marks.connect_draw(move |area, cr| {
@@ -1727,8 +1746,10 @@ impl TerminalBox {
                 glib::Propagation::Proceed
             });
         }
-        overlay.add_overlay(&scrollbar_marks);
-        overlay.set_overlay_pass_through(&scrollbar_marks, true);
+        if input_shapes {
+            overlay.add_overlay(&scrollbar_marks);
+            overlay.set_overlay_pass_through(&scrollbar_marks, true);
+        }
         *self.imp().scrollbar_marks.borrow_mut() = Some(scrollbar_marks);
 
         // Configure the scrollbar (and the marks strip drawn over it) now that
