@@ -56,6 +56,11 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 configure_external_proxy() {
+    # Routing git/gh through a local MITM proxy with a custom CA is opt-in
+    # only: without OXTERM_USE_MITM_PROXY=1 do not probe or export anything.
+    if [[ "${OXTERM_USE_MITM_PROXY:-}" != "1" ]]; then
+        return 0
+    fi
     if (exec 3<>/dev/tcp/127.0.0.1/8088) 2>/dev/null; then
         exec 3>&-
         exec 3<&-

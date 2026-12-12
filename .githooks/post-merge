@@ -23,12 +23,16 @@ if ! cargo build --release --locked --bins --manifest-path "$ROOT_DIR/Cargo.toml
 fi
 
 BUILT="$ROOT_DIR/target/release/oxterm"
-install -m 0755 "$BUILT" "$ROOT_DIR/oxterm-linux-x86-64"
-install -m 0755 "$ROOT_DIR/target/release/oxterm-broker" "$ROOT_DIR/oxterm-broker-linux-x86-64"
+install -m 0755 "$BUILT" "$ROOT_DIR/oxterm-linux-x86-64" ||
+    printf '%s\n' 'Oxterm post-merge: could not refresh oxterm-linux-x86-64' >&2
+install -m 0755 "$ROOT_DIR/target/release/oxterm-broker" "$ROOT_DIR/oxterm-broker-linux-x86-64" ||
+    printf '%s\n' 'Oxterm post-merge: could not refresh oxterm-broker-linux-x86-64' >&2
 if [[ -x "$ROOT_DIR/target/release/oxterm-askpass" ]]; then
-    install -m 0755 "$ROOT_DIR/target/release/oxterm-askpass" "$ROOT_DIR/oxterm-askpass-linux-x86-64"
+    install -m 0755 "$ROOT_DIR/target/release/oxterm-askpass" "$ROOT_DIR/oxterm-askpass-linux-x86-64" ||
+        printf '%s\n' 'Oxterm post-merge: could not refresh oxterm-askpass-linux-x86-64' >&2
 fi
 
 # Refresh the copies `oxterm` in PATH resolves to, so the next launch runs this
 # build instead of whichever version was installed last.
-"$ROOT_DIR/scripts/refresh-installed.sh"
+"$ROOT_DIR/scripts/refresh-installed.sh" ||
+    printf '%s\n' 'Oxterm post-merge: refresh-installed.sh failed (installed binary may be stale)' >&2

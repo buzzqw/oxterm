@@ -12,7 +12,7 @@
 #   3. /usr/bin/oxterm is refreshed when it is writable or passwordless sudo
 #      works; otherwise the caller is told to run ./update.sh.
 
-set -u
+set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILT="${ROOT_DIR}/target/release/oxterm"
@@ -66,7 +66,9 @@ if [[ -f "$USER_BIN" ]]; then
     install_copy "$USER_BIN" && user_installed=true
 elif [[ "$system_writable" == false && "$system_sudo" == false ]] &&
     [[ ":${PATH:-}:" == *":${USER_DIR}:"* ]]; then
-    mkdir -p "$USER_DIR"
+    if ! mkdir -p "$USER_DIR"; then
+        printf '%s\n' "Oxterm: could not create ${USER_DIR}" >&2
+    fi
     if install_copy "$USER_BIN"; then
         user_installed=true
         printf '%s\n' "Oxterm: ${USER_DIR} comes first in PATH, so 'oxterm' now runs this build"

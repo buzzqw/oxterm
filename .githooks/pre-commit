@@ -7,7 +7,7 @@ source_changed=false
 
 while IFS= read -r path; do
     case "$path" in
-        src/*|tests/*|examples/*|build.rs|build.sh|Cargo.toml|Cargo.lock|setup.sh)
+        src/*|tests/*|examples/*|build.rs|build.sh|Cargo.toml|Cargo.lock|setup.sh|README.md|manual.md|docs/settings.md|packaging/oxterm.1|packaging/completions/*)
             source_changed=true
             break
             ;;
@@ -37,5 +37,12 @@ if ! cargo clippy --manifest-path "$ROOT_DIR/Cargo.toml" --all-targets --locked 
     exit 1
 fi
 
+printf '%s\n' 'Oxterm pre-commit: checking generated documentation...'
+if ! cargo run --locked --bin oxterm-docgen --manifest-path "$ROOT_DIR/Cargo.toml" -- --check; then
+    printf '%s\n' 'Oxterm pre-commit: run cargo run --bin oxterm-docgen and commit again' >&2
+    exit 1
+fi
+
+# Deliberately no full `cargo test` here: too slow for a commit hook; CI runs it.
 printf '%s\n' 'Oxterm pre-commit: building release executable...'
 cargo build --release --locked --bins --manifest-path "$ROOT_DIR/Cargo.toml"

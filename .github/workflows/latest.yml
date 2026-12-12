@@ -19,10 +19,12 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@stable # ref is the toolchain selector (stable branch defaults toolchain=stable); SHA-pinning would drop that default
+        with:
+          components: clippy
 
       - name: Install GTK/VTE build dependencies
         run: |
@@ -33,6 +35,8 @@ jobs:
       - name: Build and test release
         run: |
           cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo run --locked --bin oxterm-docgen -- --check
           cargo test --all-targets --locked
           cargo build --release --locked --bins
 

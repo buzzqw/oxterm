@@ -15,12 +15,12 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@stable # ref is the toolchain selector (stable branch defaults toolchain=stable); SHA-pinning would drop that default
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Install GTK and VTE development packages
         run: |
@@ -31,13 +31,19 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Lint with Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check generated documentation
+        run: cargo run --locked --bin oxterm-docgen -- --check
+
       - name: Run tests
         run: cargo test --all-targets --locked
 
       - name: Run GUI tests
         env:
           OXTERM_GUI_TESTS: "1"
-        run: xvfb-run -a cargo test --locked --test gui_lifecycle --test control_api
+        run: xvfb-run -a cargo test --locked --test gui_lifecycle --test control_api --test connections
 
       - name: Build release executables
         run: cargo build --release --locked --bins
@@ -56,7 +62,7 @@ jobs:
             oxterm-linux-x86-64 oxterm-broker-linux-x86-64 oxterm-askpass-linux-x86-64 THEME-LICENSES.md
 
       - name: Upload executable artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oxterm-linux-x86-64
           path: dist/oxterm-linux-x86-64.tar.gz

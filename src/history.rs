@@ -1014,7 +1014,7 @@ impl HistoryManager {
             return Err("Only SELECT and EXPLAIN queries are supported".to_string());
         }
         let path = history_db_path();
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )
@@ -1024,9 +1024,11 @@ impl HistoryManager {
                 Authorization::Allow
             }
             _ => Authorization::Deny,
-        }));
+        }))
+        .map_err(|e| e.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        conn.progress_handler(10_000, Some(move || Instant::now() >= deadline));
+        conn.progress_handler(10_000, Some(move || Instant::now() >= deadline))
+            .map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare(sql_stripped).map_err(|e| e.to_string())?;
         let col_count = stmt.column_count();
         let mut rows = Vec::new();

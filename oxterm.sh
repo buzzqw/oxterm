@@ -2,7 +2,7 @@
 # Oxterm launcher — always runs a binary built from the current source.
 # If the sources are newer than the available binary, it rebuilds before launching,
 # so every new instance picks up the latest source and configuration changes.
-set -u
+set -uo pipefail
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 BIN="$SCRIPT_DIR/target/release/oxterm"
@@ -17,15 +17,18 @@ needs_rebuild() {
     if ! command -v cargo >/dev/null 2>&1; then
         return 1
     fi
-    find "$SCRIPT_DIR/src" "$SCRIPT_DIR/build.rs" \
+    # Capture instead of piping to grep -q: under pipefail, grep exiting on
+    # the first match could SIGPIPE find and mask the successful match.
+    local_newer="$(find "$SCRIPT_DIR/src" "$SCRIPT_DIR/build.rs" \
         "$SCRIPT_DIR/Cargo.toml" "$SCRIPT_DIR/Cargo.lock" \
-        -newer "$BIN" -print -quit 2>/dev/null | grep -q .
+        -newer "$BIN" -print -quit 2>/dev/null || true)"
+    [ -n "$local_newer" ]
 }
 
 if needs_rebuild; then
     echo "Oxterm: rebuilding from source..." >&2
     if ! cargo build --release --locked --bins --manifest-path "$SCRIPT_DIR/Cargo.toml" 2>&1; then
-        echo "Oxterm: build failed, running existing binary" >&2
+        echo "Oxterm: WARNING: rebuild from current source failed; falling back to the existing (stale) binary at $BIN -- recent source changes will NOT be reflected" >&2
     fi
     BIN="$SCRIPT_DIR/target/release/oxterm"
     if [ ! -x "$BIN" ]; then

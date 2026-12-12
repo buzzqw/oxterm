@@ -15,6 +15,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-${HOME}/.local}"
 
+# PREFIX is interpolated into sed replacements below; reject characters that
+# would alter the substitution (delimiter |, replacement & and \, newlines),
+# and characters that corrupt the desktop Exec field (" quoting, % field codes).
+case "$PREFIX" in
+    *'|'* | *'&'* | *'\'* | *$'\n'* | *$'\r'* | *'"'* | *'%'*)
+        printf '%s\n' "Oxterm: invalid PREFIX (must not contain |, &, \\, \" or % or newline): ${PREFIX}" >&2
+        exit 1
+        ;;
+esac
+
 BUILD=true
 for arg in "$@"; do
     case "$arg" in

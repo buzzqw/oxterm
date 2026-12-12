@@ -3,9 +3,10 @@
 Before a commit that changes Rust source or build configuration, the project
 must pass the same formatting, lint and build checks as CI. The repository hook
 `.githooks/pre-commit` runs `cargo fmt --check`,
-`cargo clippy --all-targets --locked -- -D warnings` and
+`cargo clippy --all-targets --locked -- -D warnings`,
+`cargo run --locked --bin oxterm-docgen -- --check` and
 `cargo build --release --locked` automatically and rejects the commit if any of
-them fails.
+them fails. (It deliberately does not run the full test suite; CI does.)
 
 Run `./setup.sh` once after cloning to configure Git to use the repository
 hooks. The `post-commit` hook then rebuilds the release executables, refreshes
@@ -34,6 +35,10 @@ xvfb-run -a ./scripts/smoke-gui.sh
 
 The `vte-0-70` CI job runs it on Debian 12, so anything that breaks only on the
 oldest supported VTE fails the build instead of a release.
+
+The end-to-end stored-password login (`scripts/e2e/password-login.sh`) is not
+run in CI; run it manually before a release that touches connection/password
+handling, and note the result in the release checklist.
 
 ## Source layout
 

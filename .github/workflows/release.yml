@@ -39,14 +39,14 @@ jobs:
           printf 'value=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Check out release
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ steps.tag.outputs.value }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@stable # ref is the toolchain selector (stable branch defaults toolchain=stable); SHA-pinning would drop that default
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Install GTK/VTE build dependencies
         run: |
@@ -57,6 +57,8 @@ jobs:
       - name: Build release executables
         run: |
           cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo run --locked --bin oxterm-docgen -- --check
           cargo test --all-targets --locked
           cargo build --release --locked --bins
 

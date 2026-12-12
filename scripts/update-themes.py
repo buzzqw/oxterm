@@ -30,7 +30,15 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-UPSTREAM = "https://github.com/mbadolato/iTerm2-Color-Schemes/archive/refs/heads/master.tar.gz"
+# Pinned to an upstream commit SHA (resolve: git ls-remote
+# https://github.com/mbadolato/iTerm2-Color-Schemes refs/heads/master)
+# instead of the moving master branch; Dependabot-style bumps are manual:
+# update the SHA, regenerate assets/themes.json, review the diff.
+UPSTREAM_COMMIT = "fc1d21af4bdca222fcff1ec7f0e65c97094edd4e"
+UPSTREAM = (
+    "https://github.com/mbadolato/iTerm2-Color-Schemes"
+    f"/archive/{UPSTREAM_COMMIT}.tar.gz"
+)
 ALLOWED_LICENCES = {
     "MIT",
     "Apache-2.0",
@@ -69,13 +77,37 @@ def source_tree() -> Path:
     argument = sys.argv[1] if len(sys.argv) > 1 else None
     if argument:
         return Path(argument).resolve()
+    if sys.version_info < (3, 12):
+        sys.exit(
+            "update-themes.py requires Python >= 3.12 "
+            "(tarfile extractall filter= is unavailable)"
+        )
     print("downloading", UPSTREAM, file=sys.stderr)
-    with urllib.request.urlopen(UPSTREAM) as response:
-        payload = response.read()
+    # 64 MiB cap: the pinned-commit tarball is only a few MB.
+    max_bytes = 64 * 1024 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    with urllib.request.urlopen(UPSTREAM, timeout=60) as response:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                sys.exit(f"downloaded tarball exceeds the 64 MiB cap ({max_bytes} bytes)")
+            chunks.append(chunk)
+    payload = b"".join(chunks)
     directory = Path(tempfile.mkdtemp(prefix="iterm-themes-"))
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
-        archive.extractall(directory)
-    return next(directory.iterdir())
+        # filter="data" rejects absolute/traversing paths and special files.
+        archive.extractall(directory, filter="data")
+    entries = list(directory.iterdir())
+    if len(entries) != 1 or not entries[0].is_dir():
+        sys.exit(
+            f"expected exactly one top-level directory in downloaded tarball, "
+            f"found {len(entries)}: {[entry.name for entry in entries]}"
+        )
+    return entries[0]
 
 
 def parse_scheme(path: Path) -> dict | None:

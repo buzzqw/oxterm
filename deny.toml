@@ -1,0 +1,39 @@
+[advisories]
+version = 2
+
+# glib 0.18 VariantStrIter unsoundness. No patched GTK3-compatible release
+# exists (fix is in glib >= 0.20, which the whole GTK3 stack pins against);
+# grep-verified zero uses of VariantStrIter in src/ and tests/. Revisit on
+# GTK4 migration.
+[[advisories.ignore]]
+id = "RUSTSEC-2024-0429"
+reason = "glib 0.18 line has no patched release (fix in >=0.20, incompatible with GTK3 stack); VariantStrIter unused in this codebase"
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "EUPL-1.2",
+    "LGPL-2.1-or-later",
+    "GPL-3.0",
+    "Apache-2.0 WITH LLVM-exception",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
