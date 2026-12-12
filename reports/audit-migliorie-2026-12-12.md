@@ -200,3 +200,33 @@ extensions.rs, settings.rs (accessor), build.rs.
 - P2: book/usage connessioni non cachati di proposito (correttezza vs scritture esterne), letture bounded.
 - F3: `rust-version = "1.97"` è un floor dichiarato, non il minimo verificato.
 - F7: `dtolnay/rust-toolchain@stable` floating di proposito (il ref seleziona la toolchain).
+
+## Benchmark post-audit (A/B pre `e266d32` vs post `1daba0a`, stessa sessione)
+
+Metodo: build release del codice pre-audit in worktree separato; `bench-core`,
+`bench-startup.sh` (ordine pre/cur/cur/pre) e `bench-compare.sh` (controllo
+xfce4-terminal + round a ordine inverso) in ambiente Xvfb identico per entrambi
+i lati. `close_ms` non misurabile in Xvfb (nessun WM, fallisce per tutti i
+terminali).
+
+- **Nessuna regressione >10% consistente** su metriche GUI/throughput/RSS:
+  ogni delta >10% al round 1 (drain, chunks, resize_cpu) o si muove identico
+  nel controllo xfce4 o inverte segno al round 2 → drift d'ambiente.
+  Esempi: `drain_ms` 83→100ms al round 1 ma 52 vs 56ms (cur migliore) al
+  round 2; `startup_ms` +5,5% poi −16%.
+- **RSS piatta**: `idle_rss` +0,2%/+0,6%, `peak_rss` +0,3%/+0,4%,
+  `tabs_rss` +0,2%, `gui_rss` −6,6% (range non sovrapposti, miglioramento).
+  I valori RSS più alti delle baseline storiche sono effetto dell'ambiente
+  Xvfb (anche xfce4 +65% vs la sua baseline), non dei fix.
+- **Binario**: 8.043.264 → 8.209.920 byte (+2,1%, rusqlite 0.41 incluso).
+- **Unica micro-regressione reale**: `settings_document_ns` +18,7%
+  (11→13 µs/op, range non sovrapposti su 3-vs-3 run) e `defaults_ns` +6,8% —
+  path di load delle impostazioni, costo assoluto ~2 µs/op, invisibile allo
+  startup (`settings_ms` invariato/veloce, `gui_ready` +3,5ms = rumore).
+- **Miglioramenti misurati vs baseline storiche** (ambienti diversi, indicativo):
+  `chunks_ms` 319→167, `resize_ms` 138→69, `drain_plain_ms` 81→55.
+
+Decisione baseline: **nessuna baseline aggiornata**. `bench/compare-baseline.txt`
+e `bench/startup-baseline.txt` restano quelle registrate su display reale
+(provenienza diversa da Xvfb); `bench-core` è sotto baseline su tutte le
+metriche (`--check` verde, tolleranza 5×) e resta un guardrail valido.
