@@ -29,7 +29,7 @@ rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 regex = "1"
 libc = "0.2"
 nix = { version = "0.29", features = ["process", "term", "fs", "signal", "ioctl", "poll"] }
-dirs = "5"
+dirs = "7"
 once_cell = "1"
 shell-words = "1"
 
