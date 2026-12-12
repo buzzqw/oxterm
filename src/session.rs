@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::logging::LOGGER;
 use crate::persistence::atomic_write;
+use crate::persistence::read_bounded;
+use crate::persistence::read_bounded_string;
 use crate::persistence::validate_name;
 use crate::settings;
 
@@ -64,6 +66,10 @@ pub struct SessionData {
 
 const SPLIT_MODES: [&str; 3] = ["single", "vertical", "horizontal"];
 const MAX_TABS: usize = 100;
+/// Session files are capped at `MAX_TABS` tabs per side with truncated
+/// titles, so 1 MiB is generous; it keeps a huge/corrupt file from being
+/// read whole at startup (and bounds the export read-back below alike).
+const MAX_SESSION_BYTES: u64 = 1024 * 1024;
 
 pub fn save_session(name: &str, data: &SessionData) -> bool {
     if data.tabs_left.len() > MAX_TABS || data.tabs_right.len() > MAX_TABS {
@@ -127,7 +133,8 @@ pub fn save_session(name: &str, data: &SessionData) -> bool {
 
 pub fn export_session(name: &str, destination: &str) -> Result<(), String> {
     let source = session_path(name)?;
-    let content = fs::read(&source).map_err(|e| format!("could not read session: {}", e))?;
+    let content = read_bounded(&source, MAX_SESSION_BYTES)
+        .map_err(|e| format!("could not read session: {}", e))?;
     let destination = PathBuf::from(destination);
     let parent = destination
         .parent()
@@ -228,7 +235,7 @@ pub fn load_session(name: &str) -> Option<SessionData> {
     if !p.exists() {
         return None;
     }
-    match fs::read_to_string(&p) {
+    match read_bounded_string(&p, MAX_SESSION_BYTES) {
         Ok(content) => match serde_json::from_str::<Value>(&content) {
             Ok(data) => match validate_state(&data) {
                 Some(v) => Some(v),

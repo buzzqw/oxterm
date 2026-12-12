@@ -24,6 +24,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::persistence;
+
 /// Largest accepted workspace file.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -79,18 +81,11 @@ pub struct Workspace {
     pub panes: Vec<Pane>,
 }
 
-/// Read a workspace file, enforcing the size limit.
+/// Read a workspace file, enforcing the size limit. The bounded read
+/// replaces the old metadata-length-then-read pair, whose length check a
+/// growing file could race past.
 pub fn read(path: &Path) -> Result<String, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "{} is larger than {} KiB",
-            path.display(),
-            MAX_FILE_BYTES / 1024
-        ));
-    }
-    std::fs::read_to_string(path)
+    persistence::read_bounded_string(path, MAX_FILE_BYTES)
         .map_err(|error| format!("cannot read {}: {}", path.display(), error))
 }
 
@@ -363,5 +358,22 @@ mod tests {
                 .is_err()
         );
         assert!(parse(r##"{"version": 1, "panes": [{"tabs":[{"color":"red"}]}]}"##).is_err());
+    }
+
+    #[test]
+    fn read_rejects_files_over_the_cap() {
+        let path = std::env::temp_dir().join(format!(
+            "oxterm-workspace-read-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, vec![b'x'; (MAX_FILE_BYTES + 1) as usize]).unwrap();
+        let error = read(&path).unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        let _ = std::fs::remove_file(&path);
     }
 }

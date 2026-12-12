@@ -3,7 +3,8 @@
 //! The comparison is display-free and does no I/O: the GUI collects the two
 //! listings, shows the plans and hands the selected ones to the transfer queue.
 //! With no common ancestor available, the newer mtime decides a one-sided
-//! change; different sizes at (almost) the same time are a conflict.
+//! change between equal-sized files; different sizes are always a conflict,
+//! and an unknown (zero) mtime on one side is a conflict too.
 
 use std::collections::HashMap;
 
@@ -39,10 +40,12 @@ pub struct SyncPlan {
 /// Results are sorted by path; duplicate paths keep the first entry.
 ///
 /// Files present on one side only are uploaded or downloaded. When both sides
-/// have the file, equal sizes and mtimes within `tolerance_secs` mean `Same`;
-/// otherwise a newer local or remote mtime wins, and differing sizes with
-/// mtimes inside the tolerance are a `Conflict`. Only `Upload` and `Download`
-/// plans start out selected.
+/// have the file, differing sizes are always a `Conflict` (no common ancestor
+/// proves which edit discarded bytes), as is an mtime of zero on one side
+/// while the other side is non-zero (an unknown time must not pick a
+/// direction). Equal sizes with mtimes within `tolerance_secs` mean `Same`;
+/// otherwise, for equal sizes, a newer local or remote mtime wins. Only
+/// `Upload` and `Download` plans start out selected.
 pub fn compare(local: &[SyncItem], remote: &[SyncItem], tolerance_secs: i64) -> Vec<SyncPlan> {
     let mut local_by_path: HashMap<&str, &SyncItem> = HashMap::new();
     let mut remote_by_path: HashMap<&str, &SyncItem> = HashMap::new();
@@ -89,10 +92,11 @@ pub fn compare(local: &[SyncItem], remote: &[SyncItem], tolerance_secs: i64) -> 
             ),
             (Some(l), Some(r)) => {
                 let delta = l.local_mtime.saturating_sub(r.remote_mtime).unsigned_abs();
-                let action = if l.local_size == r.remote_size && delta <= tolerance {
-                    SyncAction::Same
-                } else if delta <= tolerance {
+                let unknown_mtime = (l.local_mtime == 0) != (r.remote_mtime == 0);
+                let action = if l.local_size != r.remote_size || unknown_mtime {
                     SyncAction::Conflict
+                } else if delta <= tolerance {
+                    SyncAction::Same
                 } else if l.local_mtime > r.remote_mtime {
                     SyncAction::Upload
                 } else {
@@ -219,22 +223,53 @@ mod tests {
         let plans = compare(&both, &both, 2);
         assert_eq!(plans[0].action, SyncAction::Conflict);
         assert!(!plans[0].selected);
+    }
 
-        // A clear mtime difference still picks the newer side.
+    #[test]
+    fn differing_sizes_are_a_conflict_even_with_far_mtimes() {
+        // Without a common ancestor a newer mtime must not silently discard
+        // the size difference: either side may have lost bytes.
         let newer = [item("a.txt", 10, 7, 200, 100)];
-        assert_eq!(compare(&newer, &newer, 2)[0].action, SyncAction::Upload);
+        let plans = compare(&newer, &newer, 2);
+        assert_eq!(plans[0].action, SyncAction::Conflict);
+        assert!(!plans[0].selected);
         let older = [item("a.txt", 10, 7, 100, 200)];
-        assert_eq!(compare(&older, &older, 2)[0].action, SyncAction::Download);
+        let plans = compare(&older, &older, 2);
+        assert_eq!(plans[0].action, SyncAction::Conflict);
+        assert!(!plans[0].selected);
+    }
+
+    #[test]
+    fn an_unknown_zero_mtime_on_one_side_is_a_conflict() {
+        // Callers pass 0 when a side has no usable mtime (e.g. a listing
+        // entry without one); that must not force Upload/Download.
+        for both in [
+            [item("a.txt", 10, 10, 0, 500)],
+            [item("a.txt", 10, 10, 500, 0)],
+            [item("a.txt", 10, 7, 0, 500)],
+            [item("a.txt", 10, 7, 500, 0)],
+        ] {
+            let plans = compare(&both, &both, 2);
+            assert_eq!(plans[0].action, SyncAction::Conflict, "{both:?}");
+            assert!(!plans[0].selected);
+        }
+        // Both zero is not "one side unknown": equal sizes are simply Same.
+        let both = [item("a.txt", 10, 10, 0, 0)];
+        assert_eq!(compare(&both, &both, 2)[0].action, SyncAction::Same);
     }
 
     #[test]
     fn selection_controls_the_generated_operations() {
-        let local = [item("a.txt", 10, 0, 100, 0), item("b.txt", 0, 20, 0, 200)];
+        // Genuinely one-sided listings (the previous same-slice-on-both-sides
+        // construction only looked one-sided via the zero fields, which are
+        // now size differences / unknown mtimes and hence Conflicts).
+        let local = [item("a.txt", 10, 0, 100, 0)];
+        let remote = [item("b.txt", 0, 20, 0, 200)];
         let both = [
             item("c.txt", 10, 10, 100, 100),
             item("d.txt", 10, 7, 100, 100),
         ];
-        let mut plans = compare(&local, &local, 2);
+        let mut plans = compare(&local, &remote, 2);
         plans.extend(compare(&both, &both, 2));
         plans.sort_by(|a, b| a.item.path.cmp(&b.item.path));
         assert_eq!(

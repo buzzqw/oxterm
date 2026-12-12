@@ -106,11 +106,10 @@ fn parse_line(line: &str) -> Option<RemoteEntry> {
 /// Folders first, then by name, ignoring case.
 pub fn parse_listing(output: &str) -> Vec<RemoteEntry> {
     let mut entries: Vec<RemoteEntry> = output.lines().filter_map(parse_line).collect();
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    // Cached key: the lowercase name is built once per entry, not once per
+    // comparison.
+    entries
+        .sort_by_cached_key(|entry| (std::cmp::Reverse(entry.is_dir), entry.name.to_lowercase()));
     entries
 }
 
@@ -404,10 +403,21 @@ impl std::fmt::Display for TransferError {
     }
 }
 
+/// Deadline for a [`run`] operation with no caller-supplied cancel flag: a
+/// listing or a home-directory lookup that hangs must not hang forever. The
+/// transfer paths use [`run_cancellable`] with a real flag and no deadline,
+/// because a large copy may legitimately take much longer.
+const RUN_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Run one script and return its output. Blocks, so call it off the GUI thread.
 pub fn run(connection: &Connection, operation_script: &str) -> Result<String, String> {
-    run_cancellable(connection, operation_script, &AtomicBool::new(false))
-        .map_err(|error| error.message())
+    run_with_deadline(
+        connection,
+        operation_script,
+        &AtomicBool::new(false),
+        Some(Instant::now() + RUN_DEADLINE),
+    )
+    .map_err(|error| error.message())
 }
 
 /// Run one script, killing the remote program when `cancel` becomes true.
@@ -415,6 +425,15 @@ pub fn run_cancellable(
     connection: &Connection,
     operation_script: &str,
     cancel: &AtomicBool,
+) -> Result<String, TransferError> {
+    run_with_deadline(connection, operation_script, cancel, None)
+}
+
+fn run_with_deadline(
+    connection: &Connection,
+    operation_script: &str,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> Result<String, TransferError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(TransferError::Cancelled);
@@ -448,16 +467,21 @@ pub fn run_cancellable(
     let mut child = command
         .spawn()
         .map_err(|error| TransferError::Failed(format!("cannot run {}: {}", program, error)))?;
+    // Spawn the readers before writing the script: a program echoing a large
+    // listing while a large script is still being written would otherwise
+    // deadlock with both sides blocked on full pipes.
+    let readers = spawn_readers(&mut child);
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(error) = stdin.write_all(input.as_bytes()) {
             kill_tree(&mut child);
+            drop(readers);
             return Err(TransferError::Failed(format!(
                 "cannot talk to {}: {}",
                 program, error
             )));
         }
     }
-    wait_for_output(child, program, Some(cancel))
+    wait_with_readers(child, program, Some(cancel), deadline, readers)
 }
 
 /// Stop a child and anything it started.
@@ -475,56 +499,74 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+type PipeReader = std::thread::JoinHandle<super::commands::CappedOutput>;
+
+/// Start the capped drain threads for a child's two pipes.
+fn spawn_readers(child: &mut Child) -> (Option<PipeReader>, Option<PipeReader>) {
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| super::commands::drain_capped(pipe, super::commands::MAX_STREAM_BYTES));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| super::commands::drain_capped(pipe, super::commands::MAX_STREAM_BYTES));
+    (stdout, stderr)
+}
+
 /// Wait for a child while draining both pipes on their own threads.
 ///
 /// `Child::wait_with_output` blocks until the end and cannot be interrupted;
-/// polling `try_wait` gives cancellation a chance to kill a transfer that
-/// would otherwise keep the socket and the disk busy after the window closed.
-fn wait_for_output(
+/// polling `try_wait` gives cancellation (or `deadline`) a chance to kill a
+/// transfer that would otherwise keep the socket and the disk busy after the
+/// window closed. On a kill the reader handles are dropped (detached), never
+/// joined: a grandchild that escaped the session and holds a pipe open must
+/// not block the caller forever.
+fn wait_with_readers(
     mut child: Child,
     program: &str,
     cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    readers: (Option<PipeReader>, Option<PipeReader>),
 ) -> Result<String, TransferError> {
-    let mut out_reader = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
-            buffer
-        })
-    });
-    let mut err_reader = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
-            buffer
-        })
-    });
-
+    let (mut out_reader, mut err_reader) = readers;
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             kill_tree(&mut child);
-            if let Some(handle) = out_reader.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = err_reader.take() {
-                let _ = handle.join();
-            }
+            drop(out_reader.take());
+            drop(err_reader.take());
             return Err(TransferError::Cancelled);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            kill_tree(&mut child);
+            drop(out_reader.take());
+            drop(err_reader.take());
+            return Err(TransferError::Failed(format!("{program} timed out")));
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let empty = || super::commands::CappedOutput {
+                    bytes: Vec::new(),
+                    truncated: false,
+                };
                 let stdout = out_reader
                     .take()
                     .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
+                    .unwrap_or_else(empty);
                 let stderr = err_reader
                     .take()
                     .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
+                    .unwrap_or_else(empty);
                 if status.success() {
-                    return Ok(String::from_utf8_lossy(&stdout).to_string());
+                    if stdout.truncated {
+                        return Err(TransferError::Failed(format!(
+                            "{program} output exceeds the {} byte limit",
+                            super::commands::MAX_STREAM_BYTES
+                        )));
+                    }
+                    return Ok(String::from_utf8_lossy(&stdout.bytes).to_string());
                 }
-                let errors = String::from_utf8_lossy(&stderr);
+                let errors = String::from_utf8_lossy(&stderr.bytes);
                 let message = errors
                     .lines()
                     .rev()
@@ -535,6 +577,8 @@ fn wait_for_output(
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => {
                 kill_tree(&mut child);
+                drop(out_reader.take());
+                drop(err_reader.take());
                 return Err(TransferError::Failed(format!(
                     "{} failed: {}",
                     program, error
@@ -542,6 +586,16 @@ fn wait_for_output(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn wait_for_output(
+    mut child: Child,
+    program: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, TransferError> {
+    let readers = spawn_readers(&mut child);
+    wait_with_readers(child, program, cancel, None, readers)
 }
 
 /// The folder a session starts in.
@@ -585,19 +639,44 @@ fn list_uncached(connection: &Connection, path: &str) -> Result<Vec<RemoteEntry>
     Ok(entries)
 }
 
+/// Bounds for a recursive delete walk: deep enough for any real tree, shallow
+/// enough that a hostile or looping listing cannot recurse forever or grow
+/// without limit. Symlinked folders are not followed (`is_dir` is false for
+/// links), as before.
+const MAX_TREE_DEPTH: usize = 64;
+const MAX_TREE_ENTRIES: usize = 100_000;
+
 fn collect_tree(
     connection: &Connection,
     path: &str,
     files: &mut Vec<String>,
     dirs: &mut Vec<String>,
 ) -> Result<(), String> {
-    for entry in list_uncached(connection, path)? {
-        let child = join(path, &entry.name);
-        if entry.is_dir {
-            dirs.push(child.clone());
-            collect_tree(connection, &child, files, dirs)?;
-        } else {
-            files.push(child);
+    // Iterative DFS with an explicit stack: a directory is recorded before
+    // its children are pushed, so `dirs` stays parent-before-descendant and
+    // the caller's reversed `rmdir` order still empties folders first.
+    let mut stack: Vec<(String, usize)> = vec![(path.to_string(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(format!(
+                "the folder tree under {} is too deep to delete safely",
+                path
+            ));
+        }
+        for entry in list_uncached(connection, &current)? {
+            if files.len() + dirs.len() >= MAX_TREE_ENTRIES {
+                return Err(format!(
+                    "the folder tree under {} has too many entries to delete safely",
+                    path
+                ));
+            }
+            let child = join(&current, &entry.name);
+            if entry.is_dir {
+                dirs.push(child.clone());
+                stack.push((child, depth + 1));
+            } else {
+                files.push(child);
+            }
         }
     }
     Ok(())

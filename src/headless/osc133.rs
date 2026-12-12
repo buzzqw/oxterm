@@ -84,11 +84,15 @@ fn parse_exit_status(status: &str) -> Option<i64> {
 /// A single `read(2)` can return half a line or several lines at once, and no
 /// single line may grow past [`MAX_BUFFER`]: when that happens the line is
 /// dropped and [`take_overflow`](Self::take_overflow) reports it so the caller
-/// can log it exactly once.
+/// can log it exactly once. The rest of an overlong line is discarded up to
+/// its terminating newline (across reads), so a suffix of it can never be
+/// reparsed as a fresh, invented event. Lines completed before the overflow
+/// point in the same batch are still emitted.
 #[derive(Debug, Default)]
 pub struct LineBuffer {
     pending: Vec<u8>,
     overflowed: bool,
+    discarding: bool,
 }
 
 impl LineBuffer {
@@ -99,30 +103,64 @@ impl LineBuffer {
     /// Append bytes read from the FIFO and return the events they completed,
     /// already trimmed, with blank lines dropped.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        // Bound the append before allocating: a single call with an arbitrarily
-        // large slice must not grow the buffer past MAX_BUFFER, and a line that
-        // completes inside such a slice must not slip through unchecked. A batch
-        // that does not fit is dropped whole rather than kept as a truncated
-        // line that could corrupt the next event; the next batch is read
-        // normally.
-        if self.pending.len() + bytes.len() > MAX_BUFFER {
-            self.pending.clear();
-            self.overflowed = true;
-            return Vec::new();
-        }
-        self.pending.extend_from_slice(bytes);
         let mut lines = Vec::new();
-        let mut start = 0;
-        while let Some(offset) = self.pending[start..].iter().position(|&b| b == b'\n') {
-            let end = start + offset;
-            let line = String::from_utf8_lossy(&self.pending[start..end]);
-            let line = line.trim();
-            if !line.is_empty() {
-                lines.push(line.to_string());
+        let mut rest = bytes;
+        // Discard the remainder of an overlong line, across reads, up to and
+        // including its newline. Without this the suffix would accumulate as
+        // a fresh line and could be parsed as an invented event (a fake
+        // `D0` success, for instance).
+        if self.discarding {
+            match rest.iter().position(|&b| b == b'\n') {
+                None => return lines,
+                Some(offset) => {
+                    rest = &rest[offset + 1..];
+                    self.discarding = false;
+                }
             }
-            start = end + 1;
         }
-        self.pending.drain(..start);
+        // Bound each line before copying it into `pending`: a single call
+        // with an arbitrarily large slice must not grow the buffer past
+        // MAX_BUFFER. Lines are completed (or dropped) one at a time, so
+        // lines finished before an overflow point in this batch survive.
+        while !rest.is_empty() {
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(offset) => {
+                    let segment = &rest[..offset];
+                    // The newline counts towards the bound, matching the
+                    // historical whole-batch check: a line of MAX_BUFFER
+                    // content bytes plus its newline does not fit.
+                    if self.pending.len() + segment.len() + 1 > MAX_BUFFER {
+                        self.pending.clear();
+                        self.overflowed = true;
+                        // This line's newline is consumed here, so the
+                        // following bytes start a genuinely fresh line.
+                    } else {
+                        self.pending.extend_from_slice(segment);
+                        let line = String::from_utf8_lossy(&self.pending);
+                        let line = line.trim();
+                        if !line.is_empty() {
+                            lines.push(line.to_string());
+                        }
+                        self.pending.clear();
+                    }
+                    rest = &rest[offset + 1..];
+                }
+                None => {
+                    // Unterminated tail: keep it only while it fits whole.
+                    // Past the bound the line is overlong with no newline in
+                    // sight, so discard it and everything up to its newline
+                    // in later reads (`discarding`).
+                    if self.pending.len() + rest.len() > MAX_BUFFER {
+                        self.pending.clear();
+                        self.overflowed = true;
+                        self.discarding = true;
+                    } else {
+                        self.pending.extend_from_slice(rest);
+                    }
+                    rest = &[];
+                }
+            }
+        }
         lines
     }
 
@@ -262,8 +300,37 @@ mod tests {
         assert!(buffer.push(&huge).is_empty());
         assert!(buffer.take_overflow());
         assert!(!buffer.take_overflow(), "the flag is cleared by reading it");
-        // The reader recovers on the next complete line.
-        assert_eq!(buffer.push(b"D0\n"), vec!["D0"]);
+        // The reader is still discarding the overlong line: the next line is
+        // its suffix, ending at its newline, and must not be reparsed.
+        assert!(buffer.push(b"D0\n").is_empty());
+        // Recovery happens on the line after that newline.
+        assert_eq!(buffer.push(b"A\n"), vec!["A"]);
+    }
+
+    #[test]
+    fn an_overlong_suffix_is_not_reparsed_as_an_event() {
+        // Junk past the limit, then a suffix that looks like a fake success
+        // in a later read, then a genuine event: only the genuine one lands.
+        let mut buffer = LineBuffer::new();
+        let junk = vec![b'x'; MAX_BUFFER + 1];
+        assert!(buffer.push(&junk).is_empty());
+        assert!(buffer.take_overflow());
+        let lines = buffer.push(b"D0\nA\nCtrue\n");
+        assert_eq!(lines, vec!["A", "Ctrue"]);
+        assert_eq!(
+            events(&lines.iter().map(String::as_str).collect::<Vec<_>>()),
+            vec![Event::PromptStart, Event::CommandStart("true")]
+        );
+    }
+
+    #[test]
+    fn lines_completed_before_an_overflow_in_one_batch_survive() {
+        let mut buffer = LineBuffer::new();
+        let mut packet = b"A\n".to_vec();
+        packet.extend_from_slice(&vec![b'C'; MAX_BUFFER]);
+        packet.extend_from_slice(b"\nD0\n");
+        assert_eq!(buffer.push(&packet), vec!["A", "D0"]);
+        assert!(buffer.take_overflow());
     }
 
     #[test]

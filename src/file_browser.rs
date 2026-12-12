@@ -65,11 +65,15 @@ enum Job {
         remote: String,
         local: String,
         name: String,
+        /// Shared cancel token, like `Transfer`: closing the window or
+        /// pressing Cancel must also stop an edit download.
+        cancel: Arc<AtomicBool>,
     },
     EditUpload {
         local: String,
         remote: String,
         name: String,
+        cancel: Arc<AtomicBool>,
     },
     /// Read a listing for the compare dialog through the browser's cache.
     SyncList(String),
@@ -152,16 +156,10 @@ fn worker(mut connection: Connection, jobs: mpsc::Receiver<Job>, results: mpsc::
                 remote,
                 local,
                 name,
+                cancel,
             } => Outcome::EditReady {
                 local: PathBuf::from(local.clone()),
-                result: remote_files::transfer(
-                    &connection,
-                    false,
-                    false,
-                    &remote,
-                    &local,
-                    &AtomicBool::new(false),
-                ),
+                result: remote_files::transfer(&connection, false, false, &remote, &local, &cancel),
                 remote,
                 name,
             },
@@ -169,15 +167,9 @@ fn worker(mut connection: Connection, jobs: mpsc::Receiver<Job>, results: mpsc::
                 local,
                 remote,
                 name,
+                cancel,
             } => Outcome::EditUploaded {
-                result: remote_files::transfer(
-                    &connection,
-                    true,
-                    false,
-                    &local,
-                    &remote,
-                    &AtomicBool::new(false),
-                ),
+                result: remote_files::transfer(&connection, true, false, &local, &remote, &cancel),
                 remote,
                 name,
             },
@@ -1229,6 +1221,7 @@ impl Browser {
             remote,
             local: local.display().to_string(),
             name: name.clone(),
+            cancel: self.cancel.clone(),
         });
     }
 
@@ -1372,6 +1365,7 @@ impl Browser {
                 local: local.display().to_string(),
                 remote: remote.clone(),
                 name: name.clone(),
+                cancel: browser.cancel.clone(),
             });
             glib::ControlFlow::Continue
         });
@@ -1973,7 +1967,7 @@ pub fn open_at(
     }
     // Queued transfers refresh both panes when a copy ends, without keeping
     // the browser alive: the listener only holds a weak reference.
-    crate::transfer_queue_ui::subscribe({
+    let transfer_subscription = crate::transfer_queue_ui::subscribe({
         let weak = Rc::downgrade(&browser);
         move || {
             if let Some(browser) = weak.upgrade() {
@@ -1997,6 +1991,7 @@ pub fn open_at(
         let cancel_on_close = browser.cancel.clone();
         window.connect_destroy(move |_| {
             cancel_on_close.store(true, Ordering::SeqCst);
+            crate::transfer_queue_ui::unsubscribe(transfer_subscription);
             keep_alive.borrow_mut().take();
         });
     }

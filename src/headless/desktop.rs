@@ -16,10 +16,12 @@
 //! A server started for one session gets a one-time password typed into the tab with
 //! echo off.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +132,13 @@ impl VncServer {
     }
 }
 
+/// Highest display number accepted. The field is only checked as text when a
+/// connection is saved, so a value such as `:60000` could otherwise reach the
+/// port arithmetic (`5900 + display` overflows `u16`) and the X server naming
+/// in `start_virtual`. 999 keeps the port (`5900 + 999`) and the display sane
+/// while leaving every plausible existing configuration untouched.
+const MAX_VNC_DISPLAY: u16 = 999;
+
 fn vnc_display_number(connection: &Connection) -> u16 {
     connection
         .vnc_display
@@ -137,6 +146,7 @@ fn vnc_display_number(connection: &Connection) -> u16 {
         .trim_start_matches(':')
         .parse()
         .unwrap_or(1)
+        .min(MAX_VNC_DISPLAY)
 }
 
 /// The port the service listens on, as seen from the far end of the tunnel.
@@ -152,7 +162,9 @@ pub fn remote_port(connection: &Connection) -> u16 {
             .unwrap_or(SPICE_PORT),
         _ => {
             if connection.vnc_server.is_virtual() {
-                return VNC_BASE_PORT + vnc_display_number(connection);
+                return VNC_BASE_PORT
+                    .checked_add(vnc_display_number(connection))
+                    .unwrap_or(VNC_BASE_PORT);
             }
             if connection.vnc_server == VncServer::Direct {
                 return connection
@@ -340,17 +352,49 @@ pub fn service_is_ready(protocol: Protocol, port: u16) -> bool {
     stream.read_exact(&mut banner).is_ok() && &banner == b"RFB"
 }
 
-/// A password for one session.
-pub fn one_time_password() -> String {
+/// Fill `buf` from `getrandom`, falling back to `/dev/urandom` for whatever
+/// remains, as in `password.rs`. Failure is reported, never masked by the
+/// zero-filled buffer the caller started with.
+fn fill_random_bytes(buf: &mut [u8]) -> bool {
+    let mut filled = 0;
+    while filled < buf.len() {
+        // SAFETY: `buf[filled..]` is valid writable memory of exactly the
+        // length passed, and `getrandom` writes at most that many bytes.
+        let written =
+            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf[filled..].len(), 0) };
+        if written > 0 {
+            filled += written as usize;
+        } else {
+            break;
+        }
+    }
+    if filled == buf.len() {
+        return true;
+    }
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf[filled..]))
+        .is_ok()
+}
+
+fn password_from_bytes<F: FnOnce(&mut [u8]) -> bool>(fill: F) -> Option<String> {
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut bytes = [0u8; OTP_LENGTH];
-    if let Ok(mut random) = std::fs::File::open("/dev/urandom") {
-        let _ = random.read_exact(&mut bytes);
+    if !fill(&mut bytes) {
+        return None;
     }
-    bytes
-        .iter()
-        .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
-        .collect()
+    Some(
+        bytes
+            .iter()
+            .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
+            .collect(),
+    )
+}
+
+/// A password for one session. `None` when no randomness is available: the
+/// caller must abort rather than start the server with a predictable one, or
+/// with an empty/mismatched password the viewer was never given.
+pub fn one_time_password() -> Option<String> {
+    password_from_bytes(fill_random_bytes)
 }
 
 pub fn program_exists(name: &str) -> bool {
@@ -364,17 +408,105 @@ fn first_available(names: &[&'static str]) -> Option<&'static str> {
     names.iter().copied().find(|name| program_exists(name))
 }
 
-/// TigerVNC's viewer takes a password from `VNC_PASSWORD`. Other viewers ask for it.
-fn vnc_viewer_takes_env_password(program: &str) -> bool {
-    Command::new(program)
+/// How long `<viewer> -help` may run, and how much of its output we read.
+const VIEWER_HELP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HELP_OUTPUT: u64 = 64 * 1024;
+
+/// Run `<program> -help` with a deadline and capped output, and say whether
+/// either stream names TigerVNC. `Command::output()` would wait forever and
+/// buffer without bound; this runs once (the answer is cached below).
+///
+/// Both pipes are drained on their own threads from the start (as in
+/// `commands::drain_capped`): polling `try_wait` without reading would let a
+/// viewer printing more than a pipe buffer block until the deadline, and the
+/// cached answer would then be a false burned in after five wasted seconds.
+fn viewer_help_mentions_tigervnc(program: &str) -> bool {
+    let mut child = match Command::new(program)
         .arg("-help")
         .stdin(Stdio::null())
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout).contains("TigerVNC")
-                || String::from_utf8_lossy(&output.stderr).contains("TigerVNC")
-        })
-        .unwrap_or(false)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + VIEWER_HELP_TIMEOUT;
+    let cap = MAX_HELP_OUTPUT as usize;
+    let mut stdout_reader = child
+        .stdout
+        .take()
+        .map(|pipe| super::commands::drain_capped(pipe, cap));
+    let mut stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| super::commands::drain_capped(pipe, cap));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    // The child has exited; join the drain threads within the same deadline
+    // rather than blocking on a pipe a helper it spawned still holds open.
+    loop {
+        let done = stdout_reader
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
+            && stderr_reader
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished());
+        if done {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let empty = || super::commands::CappedOutput {
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    let stdout = stdout_reader
+        .take()
+        .map(|handle| handle.join().unwrap_or_else(|_| empty()))
+        .unwrap_or_else(empty);
+    let stderr = stderr_reader
+        .take()
+        .map(|handle| handle.join().unwrap_or_else(|_| empty()))
+        .unwrap_or_else(empty);
+    String::from_utf8_lossy(&stdout.bytes).contains("TigerVNC")
+        || String::from_utf8_lossy(&stderr.bytes).contains("TigerVNC")
+}
+
+/// TigerVNC's viewer takes a password from `VNC_PASSWORD`. Other viewers ask
+/// for it. The probe spawns a process, so its result is cached per program.
+fn vnc_viewer_takes_env_password(program: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(program) {
+            return *cached;
+        }
+    }
+    let probed = viewer_help_mentions_tigervnc(program);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(program.to_string(), probed);
+    }
+    probed
 }
 
 /// A viewer ready to run in a tab. Its output, logs and questions stay visible
@@ -644,6 +776,24 @@ mod tests {
     }
 
     #[test]
+    fn an_out_of_range_display_is_clamped_instead_of_overflowing_the_port() {
+        let mut wild = vnc(VncServer::TigerVirtual);
+        wild.vnc_display = ":60000".into();
+        assert_eq!(vnc_display_number(&wild), 999);
+        assert_eq!(remote_port(&wild), 6899, "no u16 overflow, no wrapped port");
+
+        let mut normal = vnc(VncServer::TigerVirtual);
+        normal.vnc_display = ":3".into();
+        assert_eq!(vnc_display_number(&normal), 3);
+        assert_eq!(remote_port(&normal), 5903);
+
+        let mut garbage = vnc(VncServer::TigerVirtual);
+        garbage.vnc_display = "not-a-display".into();
+        assert_eq!(vnc_display_number(&garbage), 1, "garbage keeps the default");
+        assert_eq!(remote_port(&garbage), 5901);
+    }
+
+    #[test]
     fn hostile_values_stay_one_shell_word() {
         let mut connection = vnc(VncServer::X11vnc);
         connection.vnc_display = ":0; touch /tmp/owned".into();
@@ -762,9 +912,21 @@ mod tests {
     #[test]
     fn one_time_passwords_fit_vnc_and_differ() {
         let _guard = fake_path();
-        let first = one_time_password();
+        let first = one_time_password().expect("randomness is available");
         assert_eq!(first.len(), 8);
-        assert_ne!(first, one_time_password());
+        assert_ne!(first, one_time_password().expect("randomness is available"));
+    }
+
+    #[test]
+    fn a_random_failure_never_produces_the_zero_filled_password() {
+        // The pre-fix failure mode mapped eight zero bytes to "aaaaaaaa".
+        assert_eq!(password_from_bytes(|_| false), None);
+        let filled = password_from_bytes(|bytes| {
+            bytes.copy_from_slice(&[1; OTP_LENGTH]);
+            true
+        })
+        .expect("a successful fill yields a password");
+        assert_eq!(filled, "bbbbbbbb");
     }
 
     #[test]
@@ -776,6 +938,35 @@ mod tests {
             !prompt.is_match("GatewayPassword:        "),
             "the gateway has its own password"
         );
+    }
+
+    #[test]
+    fn a_viewer_help_past_a_pipe_buffer_is_drained_not_deadlocked() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oxterm-desktop-help-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-viewer");
+        let mut file = std::fs::File::create(&script).unwrap();
+        // Names TigerVNC, then floods both pipes past the 64 KiB buffer: an
+        // undrained probe would stall to the deadline and cache `false`.
+        writeln!(file, "#!/bin/sh").unwrap();
+        writeln!(
+            file,
+            "echo TigerVNC viewer; head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2"
+        )
+        .unwrap();
+        drop(file);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let found = viewer_help_mentions_tigervnc(script.to_str().unwrap());
+        assert!(found, "the drained help output names TigerVNC");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "drained concurrently, not burned to the deadline"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

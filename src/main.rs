@@ -86,10 +86,12 @@ pub fn popup_transient_menu(menu: &gtk::Menu) {
 }
 
 /// Move a non-Send value into a worker thread; it is only ever touched again
-/// on the main thread.
+/// on the main thread. Deliberately `Send` only, never `Sync`: the wrapped
+/// values are typically `Rc<RefCell<_>>`, and sharing `&Sendable` across
+/// threads would race their non-atomic refcounts. Every call site moves the
+/// wrapper into the worker (and back), never lending it out by reference.
 pub struct Sendable<T>(pub T);
 unsafe impl<T> Send for Sendable<T> {}
-unsafe impl<T> Sync for Sendable<T> {}
 
 impl<T> std::ops::Deref for Sendable<T> {
     type Target = T;

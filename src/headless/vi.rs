@@ -246,6 +246,19 @@ fn word_object(line: &str, col: usize, big: bool, around: bool) -> Option<(usize
     Some((start, end))
 }
 
+/// Bracket-pair range: the pair itself when `around`, else its inner range.
+/// An empty pair (`()`) has no inner range, so it yields `None` rather than
+/// an inverted `(open + 1, close - 1)` range naming the closing bracket.
+fn inner_or_around(open: usize, close: usize, around: bool) -> Option<(usize, usize)> {
+    if around {
+        Some((open, close))
+    } else if close > open + 1 {
+        Some((open + 1, close - 1))
+    } else {
+        None
+    }
+}
+
 /// Inclusive character range of a text object on one line.
 ///
 /// `kind` is one of `w`/`W` (word), `"`/`'`/`` ` `` (quotes), `(`/`[`/`{`/`<`
@@ -271,46 +284,34 @@ pub fn text_object_range(
             } else if close > open + 1 {
                 Some((open + 1, close - 1))
             } else {
-                Some((open + 1, open + 1))
+                // Empty inner object (`""`): no range, not the closing quote.
+                None
             }
         }
         '(' | ')' => {
             let (open, close) = bracket_pair(line, col, '(', ')')?;
-            Some(if around {
-                (open, close)
-            } else {
-                (open + 1, close.saturating_sub(1))
-            })
+            inner_or_around(open, close, around)
         }
         '[' | ']' => {
             let (open, close) = bracket_pair(line, col, '[', ']')?;
-            Some(if around {
-                (open, close)
-            } else {
-                (open + 1, close.saturating_sub(1))
-            })
+            inner_or_around(open, close, around)
         }
         '{' | '}' => {
             let (open, close) = bracket_pair(line, col, '{', '}')?;
-            Some(if around {
-                (open, close)
-            } else {
-                (open + 1, close.saturating_sub(1))
-            })
+            inner_or_around(open, close, around)
         }
         '<' | '>' => {
             let (open, close) = bracket_pair(line, col, '<', '>')?;
-            Some(if around {
-                (open, close)
-            } else {
-                (open + 1, close.saturating_sub(1))
-            })
+            inner_or_around(open, close, around)
         }
         _ => None,
     }
 }
 
 pub fn chars_slice(line: &str, start: usize, end: usize) -> String {
+    if end < start {
+        return String::new();
+    }
     line.chars()
         .skip(start)
         .take(end.saturating_sub(start) + 1)
@@ -374,10 +375,33 @@ mod tests {
     }
 
     #[test]
+    fn empty_inner_objects_have_no_range() {
+        // `yi"` on `""` / `yi(` on `()` must be a no-op, not yank the closer.
+        assert_eq!(text_object_range("\"\"", 0, '"', false), None);
+        assert_eq!(text_object_range("\"\"", 1, '"', false), None);
+        assert_eq!(text_object_range("''", 0, '\'', false), None);
+        assert_eq!(text_object_range("()", 0, '(', false), None);
+        assert_eq!(text_object_range("()", 1, ')', false), None);
+        assert_eq!(text_object_range("[]", 0, '[', false), None);
+        assert_eq!(text_object_range("{}", 0, '{', false), None);
+        assert_eq!(text_object_range("<>", 0, '<', false), None);
+        // Outer objects still include both delimiters.
+        assert_eq!(text_object_range("\"\"", 0, '"', true), Some((0, 1)));
+        assert_eq!(text_object_range("()", 0, '(', true), Some((0, 1)));
+        // Non-empty inner objects are unchanged.
+        assert_eq!(text_object_range("\"ab\"", 1, '"', false), Some((1, 2)));
+        assert_eq!(text_object_range("(ab)", 1, '(', false), Some((1, 2)));
+        assert_eq!(chars_slice("(ab)", 1, 2), "ab");
+    }
+
+    #[test]
     fn chars_slice_is_inclusive_and_safe() {
         assert_eq!(chars_slice("abcdef", 1, 3), "bcd");
         assert_eq!(chars_slice("abc", 2, 99), "c");
         assert_eq!(chars_slice("", 0, 3), "");
+        // An inverted range is empty, not one character at `start`.
+        assert_eq!(chars_slice("abc", 2, 1), "");
+        assert_eq!(chars_slice("abc", 1, 0), "");
     }
 
     #[test]

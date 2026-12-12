@@ -25,6 +25,8 @@ use std::path::Path;
 use regex::{Captures, Regex};
 use serde_json::Value;
 
+use super::persistence;
+
 /// Largest accepted `triggers.json`. The file is a few rules, not a database.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -157,23 +159,16 @@ impl TriggerSet {
     }
 
     /// Read a trigger file. A missing file is an empty set, not an error.
+    /// The bounded read replaces the old metadata-length-then-read pair,
+    /// whose length check a growing file could race past.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
+        let raw = match persistence::read_bounded_string(path, MAX_FILE_BYTES) {
+            Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
             }
             Err(error) => return Err(format!("cannot read {}: {}", path.display(), error)),
         };
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(format!(
-                "{} is larger than {} KiB",
-                path.display(),
-                MAX_FILE_BYTES / 1024
-            ));
-        }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
         Self::parse(&raw)
     }
 
@@ -459,47 +454,69 @@ fn resolve(action: &Action, captures: &Captures<'_>) -> Effect {
 /// braces, and leave everything else alone. The result is capped at
 /// [`MAX_EXPANSION`] characters.
 pub fn expand(template: &str, captures: &Captures<'_>) -> String {
-    let chars: Vec<char> = template.chars().collect();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if out.chars().count() >= MAX_EXPANSION {
+    let mut out = String::with_capacity(template.len().min(MAX_EXPANSION));
+    // Character count of `out`, tracked incrementally: recounting it per
+    // character made expansion O(n * MAX_EXPANSION).
+    let mut out_len = 0usize;
+    let mut chars = template.chars().peekable();
+    while let Some(current) = chars.next() {
+        if out_len >= MAX_EXPANSION {
             break;
         }
-        let current = chars[index];
-        if current == '{' && index + 1 < chars.len() && chars[index + 1] == '{' {
+        if current == '{' && chars.peek() == Some(&'{') {
+            chars.next();
             out.push('{');
-            index += 2;
+            out_len += 1;
             continue;
         }
-        if current == '}' && index + 1 < chars.len() && chars[index + 1] == '}' {
+        if current == '}' && chars.peek() == Some(&'}') {
+            chars.next();
             out.push('}');
-            index += 2;
+            out_len += 1;
             continue;
         }
         if current == '{' {
-            let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
+            // Scan the would-be group on a clone, so an invalid form still
+            // falls through as literal text with `chars` untouched.
+            let mut lookahead = chars.clone();
+            let mut group = 0usize;
+            let mut overflow = false;
+            let mut digits = 0usize;
+            while let Some(&digit) = lookahead.peek() {
+                if !digit.is_ascii_digit() {
+                    break;
+                }
+                lookahead.next();
+                digits += 1;
+                if !overflow {
+                    match group
+                        .checked_mul(10)
+                        .and_then(|value| value.checked_add(digit as usize - '0' as usize))
+                    {
+                        Some(value) => group = value,
+                        None => overflow = true,
+                    }
+                }
             }
-            if end > index + 1 && end < chars.len() && chars[end] == '}' {
-                let digits: String = chars[index + 1..end].iter().collect();
-                if let Ok(group) = digits.parse::<usize>() {
+            if digits > 0 && lookahead.peek() == Some(&'}') {
+                lookahead.next();
+                chars = lookahead;
+                if !overflow {
                     if let Some(found) = captures.get(group) {
                         for ch in found.as_str().chars() {
-                            if out.chars().count() >= MAX_EXPANSION {
+                            if out_len >= MAX_EXPANSION {
                                 break;
                             }
                             out.push(ch);
+                            out_len += 1;
                         }
                     }
                 }
-                index = end + 1;
                 continue;
             }
         }
         out.push(current);
-        index += 1;
+        out_len += 1;
     }
     out
 }
@@ -633,6 +650,24 @@ mod tests {
         assert_eq!(expand("{{x}} {1}", &captures), "{x} a");
         assert_eq!(expand("{", &captures), "{");
         assert_eq!(expand("{99}", &captures), "");
+        // Invalid forms stay literal; an overflowing group number is dropped.
+        assert_eq!(expand("{1x} {}", &captures), "{1x} {}");
+        assert_eq!(expand("{99999999999999999999999}z", &captures), "z");
+        // The cap is on output characters, however long the template is.
+        let long = expand(&"y".repeat(5000), &captures);
+        assert_eq!(long.chars().count(), MAX_EXPANSION);
+    }
+
+    #[test]
+    fn oversize_file_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "oxterm-triggers-oversize-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b'x'; (MAX_FILE_BYTES + 1) as usize]).unwrap();
+        let error = TriggerSet::load(&path).unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

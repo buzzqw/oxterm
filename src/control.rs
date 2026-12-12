@@ -42,6 +42,17 @@ pub use crate::headless::control_cli::parse_cli_mode;
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Read all of stdin for `send`/`insert-text`, capped at the largest request
+/// frame the control API accepts, so a careless `cat huge-file | oxterm send`
+/// fails fast instead of allocating the whole stream first.
+fn read_stdin_text() -> Result<String, String> {
+    crate::headless::commands::read_capped_string(
+        std::io::stdin().lock(),
+        framing::MAX_REQUEST_FRAME,
+    )
+    .map_err(|error| format!("cannot read standard input: {error}"))
+}
+
 // ── Client ───────────────────────────────────────────────────
 
 pub fn run_cli(mode: CliMode) -> i32 {
@@ -122,13 +133,10 @@ pub fn run_cli(mode: CliMode) -> i32 {
         } => {
             let text = match text {
                 Some(text) => text,
-                None => {
-                    let mut buffer = String::new();
-                    if let Err(error) = std::io::stdin().read_to_string(&mut buffer) {
-                        return fail(1, "send", &format!("cannot read standard input: {}", error));
-                    }
-                    buffer
-                }
+                None => match read_stdin_text() {
+                    Ok(buffer) => buffer,
+                    Err(error) => return fail(1, "send", &error),
+                },
             };
             let target = match resolve_pane(pane.as_deref()) {
                 Ok(target) => target,
@@ -363,17 +371,10 @@ fn run_action(pane: Option<&str>, command: ActionCommand) -> i32 {
         ActionCommand::InsertText { text } => {
             let text = match text {
                 Some(text) => text,
-                None => {
-                    let mut buffer = String::new();
-                    if let Err(error) = std::io::stdin().read_to_string(&mut buffer) {
-                        return fail(
-                            1,
-                            "action",
-                            &format!("cannot read standard input: {}", error),
-                        );
-                    }
-                    buffer
-                }
+                None => match read_stdin_text() {
+                    Ok(buffer) => buffer,
+                    Err(error) => return fail(1, "action", &error),
+                },
             };
             json!({
                 "op": "action", "action": "insert-text", "pane": pane_id, "text": text,
@@ -517,8 +518,15 @@ fn run_mcp() -> i32 {
         let Some(id) = request.get("id").cloned() else {
             continue;
         };
-        let settings = crate::settings::settings().raw_data();
-        let enabled = agent::mcp_available(&settings);
+        let enabled = crate::settings::settings().agent_enabled();
+        // `mcp_tool` reads only the policy keys and `agent_audit` from a
+        // settings tree; hand it just those instead of the whole tree.
+        let policy_settings = json!({
+            "agent_policy_read": crate::settings::settings().get_str("agent_policy_read"),
+            "agent_policy_create": crate::settings::settings().get_str("agent_policy_create"),
+            "agent_policy_input": crate::settings::settings().get_str("agent_policy_input"),
+            "agent_audit": crate::settings::settings().get_default("agent_audit", json!(true)),
+        });
         let response = match mcp::classify(&request) {
             mcp::Request::Initialize => mcp::result(
                 &id,
@@ -533,7 +541,7 @@ fn run_mcp() -> i32 {
             }
             mcp::Request::ToolsCall { name, arguments } => {
                 let result = if enabled {
-                    mcp_tool(&name, &arguments, &settings)
+                    mcp_tool(&name, &arguments, &policy_settings)
                 } else {
                     mcp::tool_error(agent::mcp_disabled_message())
                 };
@@ -823,8 +831,7 @@ fn run_browse(name: &str) -> i32 {
 }
 
 fn run_fix(pane: Option<&str>, print_only: bool, hint: Option<&str>) -> i32 {
-    let settings = crate::settings::settings().raw_data();
-    if !agent::enabled(&settings) {
+    if !crate::settings::settings().agent_enabled() {
         return fail(1, "fix", agent::disabled_message());
     }
     let target = match resolve_pane(pane) {
@@ -854,14 +861,10 @@ fn run_fix(pane: Option<&str>, print_only: bool, hint: Option<&str>) -> i32 {
 }
 
 fn run_agent(pane: Option<&str>, action: AgentAction) -> i32 {
-    let settings = crate::settings::settings().raw_data();
     match action {
         AgentAction::List => {
-            let enabled = agent::enabled(&settings);
-            let command = settings
-                .get("agent_command")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+            let enabled = crate::settings::settings().agent_enabled();
+            let command = crate::settings::settings().get_str("agent_command");
             println!(
                 "Agent features: {}",
                 if enabled { "enabled" } else { "disabled" }
@@ -871,7 +874,7 @@ fn run_agent(pane: Option<&str>, action: AgentAction) -> i32 {
                 if command.trim().is_empty() {
                     "(none)"
                 } else {
-                    command
+                    command.as_str()
                 }
             );
             let detected = agent::detected_agents();
@@ -891,34 +894,30 @@ fn run_agent(pane: Option<&str>, action: AgentAction) -> i32 {
             0
         }
         AgentAction::Show => {
-            let command = settings
-                .get("agent_command")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let remote = settings
-                .get("agent_remote_command")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let policies = agent::Policies::from_settings(&settings);
-            println!("agent_enabled: {}", agent::enabled(&settings));
+            let settings = crate::settings::settings();
+            let command = settings.get_str("agent_command");
+            let remote = settings.get_str("agent_remote_command");
+            let policies = agent::Policies::from_settings(&json!({
+                "agent_policy_read": settings.get_str("agent_policy_read"),
+                "agent_policy_create": settings.get_str("agent_policy_create"),
+                "agent_policy_input": settings.get_str("agent_policy_input"),
+            }));
+            println!("agent_enabled: {}", settings.agent_enabled());
             println!(
                 "agent_command: {}",
                 if command.trim().is_empty() {
                     "(none)"
                 } else {
-                    command
+                    command.as_str()
                 }
             );
-            let model = settings
-                .get("agent_model")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+            let model = settings.get_str("agent_model");
             println!(
                 "agent_model: {}",
                 if model.trim().is_empty() {
                     "(agent default)"
                 } else {
-                    model
+                    model.as_str()
                 }
             );
             println!(
@@ -926,14 +925,14 @@ fn run_agent(pane: Option<&str>, action: AgentAction) -> i32 {
                 if remote.trim().is_empty() {
                     "(none: local only)"
                 } else {
-                    remote
+                    remote.as_str()
                 }
             );
             println!(
                 "agent_mcp: {}",
                 settings
-                    .get("agent_mcp")
-                    .and_then(serde_json::Value::as_bool)
+                    .get_default("agent_mcp", json!(true))
+                    .as_bool()
                     .unwrap_or(true)
             );
             println!(
@@ -945,8 +944,8 @@ fn run_agent(pane: Option<&str>, action: AgentAction) -> i32 {
             println!(
                 "audit log: {}",
                 if settings
-                    .get("agent_audit")
-                    .and_then(serde_json::Value::as_bool)
+                    .get_default("agent_audit", json!(true))
+                    .as_bool()
                     .unwrap_or(true)
                 {
                     agent::audit_file().display().to_string()
@@ -957,7 +956,7 @@ fn run_agent(pane: Option<&str>, action: AgentAction) -> i32 {
             0
         }
         AgentAction::Prompt(prompt) => {
-            if !agent::enabled(&settings) {
+            if !crate::settings::settings().agent_enabled() {
                 return fail(1, "agent", agent::disabled_message());
             }
             let target = match resolve_pane(pane) {

@@ -4,7 +4,8 @@
 //! external command and no toolkit. A failed lookup is reported as an offline
 //! host rather than a panic, so a connection list can probe every entry safely.
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::headless::connections::{Connection, Kind};
@@ -31,11 +32,26 @@ pub struct Reachability {
 /// The default connect timeout, used when the caller passes 0.
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 
+/// Time left until `deadline` as seen from `now`, or `None` once the deadline
+/// has been reached or passed. Pure so the deadline arithmetic is testable
+/// without having to wait.
+fn remaining_timeout(deadline: Instant, now: Instant) -> Option<Duration> {
+    if now >= deadline {
+        None
+    } else {
+        Some(deadline - now)
+    }
+}
+
 /// Try to open a TCP connection to `host:port` within the given timeout.
 ///
-/// A timeout of 0 means [`DEFAULT_TIMEOUT_MS`]. Every address returned by the
-/// resolver is tried, so both IPv4 and IPv6 targets work. DNS failures and
-/// refused connections are normal results (`Offline`), not errors or panics.
+/// A timeout of 0 means [`DEFAULT_TIMEOUT_MS`]. The timeout bounds the whole
+/// probe — DNS lookup plus every connect attempt — not each address
+/// individually: every address returned by the resolver is tried, but each
+/// `connect_timeout` only gets whatever time is left when its turn comes, so
+/// both IPv4 and IPv6 targets work without the total blowing past the budget.
+/// DNS failures and refused connections are normal results (`Offline`), not
+/// errors or panics.
 pub fn probe_tcp(host: &str, port: u16, timeout_ms: u64) -> Reachability {
     let timeout_ms = if timeout_ms == 0 {
         DEFAULT_TIMEOUT_MS
@@ -52,14 +68,34 @@ pub fn probe_tcp(host: &str, port: u16, timeout_ms: u64) -> Reachability {
     };
 
     let started = Instant::now();
-    if let Ok(addresses) = (host, port).to_socket_addrs() {
-        for address in addresses {
-            if let Ok(stream) = TcpStream::connect_timeout(&address, timeout) {
-                drop(stream);
-                result.state = ProbeState::Online;
-                result.latency_ms = Some(started.elapsed().as_millis());
-                break;
-            }
+    let deadline = started + timeout;
+
+    // Resolve on a detached thread bounded by the same deadline: `to_socket_addrs`
+    // blocks without a timeout of its own, so waiting for it inline could hang
+    // the probe far past the budget. If the lookup outlives the deadline its
+    // thread is simply left detached (the receiver is dropped and the send
+    // fails quietly); that only costs a lingering resolver thread for the
+    // lifetime of a wedged lookup, inside a process that probes repeatedly.
+    let (sender, receiver) = mpsc::channel::<Vec<SocketAddr>>();
+    let lookup_host = host.to_string();
+    std::thread::spawn(move || {
+        if let Ok(addresses) = (lookup_host.as_str(), port).to_socket_addrs() {
+            let _ = sender.send(addresses.collect());
+        }
+    });
+    let addresses = remaining_timeout(deadline, Instant::now())
+        .and_then(|left| receiver.recv_timeout(left).ok())
+        .unwrap_or_default();
+
+    for address in &addresses {
+        let Some(left) = remaining_timeout(deadline, Instant::now()) else {
+            break;
+        };
+        if let Ok(stream) = TcpStream::connect_timeout(address, left) {
+            drop(stream);
+            result.state = ProbeState::Online;
+            result.latency_ms = Some(started.elapsed().as_millis());
+            break;
         }
     }
     result.last_check = Some(SystemTime::now());
@@ -214,6 +250,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(connection_target(&alias), ("synas".to_string(), 22));
+    }
+
+    #[test]
+    fn remaining_timeout_counts_down_to_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        assert_eq!(
+            remaining_timeout(deadline, start),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            remaining_timeout(deadline, start + Duration::from_millis(40)),
+            Some(Duration::from_millis(60))
+        );
+        // At or past the deadline there is nothing left to hand a connect.
+        assert_eq!(remaining_timeout(deadline, deadline), None);
+        assert_eq!(
+            remaining_timeout(deadline, deadline + Duration::from_millis(1)),
+            None
+        );
     }
 
     #[test]

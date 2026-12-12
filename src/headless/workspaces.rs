@@ -16,6 +16,10 @@ pub const CURRENT_VERSION: u32 = 1;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_WORKSPACES: usize = 32;
 const MAX_ENTRIES: usize = 200;
+/// Largest `workspaces.json` read into memory. A full book (32 workspaces ×
+/// 200 entries of short label/kind/target strings) serializes far below
+/// this; the cap only stops a crafted file from being read whole.
+const MAX_BOOK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// One tab in a workspace. `kind` is `connection` or `local`; `target` is a
 /// connection name or id for the former and a working directory for the latter.
@@ -187,7 +191,7 @@ pub fn default_path() -> Option<PathBuf> {
 /// Read the workbook. A missing file yields an empty one; a corrupt file is an
 /// error and is left untouched on disk.
 pub fn load(path: &Path) -> Result<WorkBook, String> {
-    let contents = match fs::read_to_string(path) {
+    let contents = match crate::headless::persistence::read_bounded_string(path, MAX_BOOK_BYTES) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(WorkBook::default());
@@ -196,10 +200,40 @@ pub fn load(path: &Path) -> Result<WorkBook, String> {
     };
     let book: WorkBook = serde_json::from_str(&contents)
         .map_err(|error| format!("{}: {}", path.display(), error))?;
+    // A newer book is refused outright below (and never rewritten), so the
+    // count caps only apply to books this build may rewrite — the same
+    // exemption `connections::load_book` gives its read-only books. Unknown
+    // fields are still ignored by serde, as before.
     if book.version > CURRENT_VERSION {
         return Err(format!("{} was written by a newer Oxterm", path.display()));
     }
+    validate_counts(&book).map_err(|error| format!("{}: {}", path.display(), error))?;
     Ok(book)
+}
+
+/// Count caps enforced at load, mirroring what `upsert` enforces on write,
+/// so a crafted file cannot materialize a book larger than the UI allows.
+/// Workspaces are flat (no group nesting), so counts are the whole story:
+/// there is no recursion depth to bound.
+fn validate_counts(book: &WorkBook) -> Result<(), String> {
+    if book.workspaces.len() > MAX_WORKSPACES {
+        return Err(format!(
+            "too many workspaces ({}; limit {})",
+            book.workspaces.len(),
+            MAX_WORKSPACES
+        ));
+    }
+    for workspace in &book.workspaces {
+        if workspace.entries.len() > MAX_ENTRIES {
+            return Err(format!(
+                "workspace {:?} has too many entries ({}; limit {})",
+                workspace.name,
+                workspace.entries.len(),
+                MAX_ENTRIES
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Write the workbook atomically with mode 0600, creating a private (0700)
@@ -383,6 +417,48 @@ mod tests {
         fs::write(file.path(), &future).unwrap();
         assert!(load(file.path()).unwrap_err().contains("newer"));
         assert_eq!(fs::read_to_string(file.path()).unwrap(), future);
+    }
+
+    #[test]
+    fn load_rejects_oversize_books_and_count_overflow() {
+        let file = TestPath::new("oversize");
+        fs::write(file.path(), vec![b'x'; (MAX_BOOK_BYTES + 1) as usize]).unwrap();
+        assert!(load(file.path()).unwrap_err().contains("larger than"));
+
+        // Counts are enforced at load, not only in `upsert`: serialize a
+        // book built by hand, bypassing `upsert`.
+        let mut book = WorkBook {
+            version: CURRENT_VERSION,
+            workspaces: (0..=MAX_WORKSPACES)
+                .map(|n| Workspace {
+                    name: format!("w{n}"),
+                    ..Workspace::default()
+                })
+                .collect(),
+        };
+        save(file.path(), &book).unwrap();
+        assert!(load(file.path())
+            .unwrap_err()
+            .contains("too many workspaces"));
+
+        book.workspaces = vec![Workspace {
+            name: "many".to_string(),
+            entries: vec![WorkspaceEntry::default(); MAX_ENTRIES + 1],
+            ..Workspace::default()
+        }];
+        save(file.path(), &book).unwrap();
+        assert!(load(file.path()).unwrap_err().contains("too many entries"));
+    }
+
+    #[test]
+    fn a_newer_book_reports_newer_even_when_also_oversize_by_count() {
+        let file = TestPath::new("newer-counts");
+        let book = WorkBook {
+            version: CURRENT_VERSION + 1,
+            workspaces: vec![Workspace::default(); MAX_WORKSPACES + 1],
+        };
+        save(file.path(), &book).unwrap();
+        assert!(load(file.path()).unwrap_err().contains("newer"));
     }
 
     #[test]

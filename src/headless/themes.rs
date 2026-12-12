@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::persistence;
+
 /// The 16 ANSI color slots, in palette order.
 pub const ANSI_KEYS: [&str; 16] = [
     "black",
@@ -444,15 +446,29 @@ fn theme(name: &str, foreground: &str, background: &str, cursor: &str, ansi: [&s
     }
 }
 
+/// Largest theme file read from disk. Real Ghostty/iTerm2 themes are a few
+/// KiB (the whole 236-theme bundled catalogue is ~112 KiB), so 1 MiB is
+/// generous headroom that still stops a crafted file from being read whole.
+pub const MAX_THEME_BYTES: u64 = 1024 * 1024;
+
+/// Most directory entries [`load_dir`] considers. Paths are sorted before
+/// the cap is applied, so which entries win is deterministic.
+pub const MAX_THEME_FILES: usize = 512;
+
 /// Read every theme file in `dir`. Unreadable or invalid files are skipped:
 /// one broken theme must not break the whole palette list.
 pub fn load_dir(dir: &Path) -> Vec<Theme> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    paths.truncate(MAX_THEME_FILES);
     let mut themes = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
+        // Regular files only, checked before opening: opening a FIFO would
+        // block until a writer appears, which a bounded read alone cannot
+        // prevent (it would still wait for the cap or EOF).
         if !path.is_file() {
             continue;
         }
@@ -466,11 +482,18 @@ pub fn load_dir(dir: &Path) -> Vec<Theme> {
 }
 
 pub fn load_file(path: &Path) -> Result<Theme, String> {
+    // Same regular-file guard as `load_dir`, for direct callers. A metadata
+    // error (e.g. a missing file) keeps the OS error message.
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let name = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_else(|| "Unnamed".to_string());
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let text =
+        persistence::read_bounded_string(path, MAX_THEME_BYTES).map_err(|e| e.to_string())?;
     parse(&name, &text)
 }
 
@@ -728,6 +751,28 @@ mod tests {
         let themes = load_dir(&dir);
         assert_eq!(themes.len(), 1);
         assert_eq!(themes[0].name, "Mine");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn oversize_and_non_regular_theme_files_are_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxterm-themes-oversize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One byte over the cap: rejected without being parsed.
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'x'; (MAX_THEME_BYTES + 1) as usize]).unwrap();
+        let error = load_file(&big).unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+        // A directory is not a regular file (the FIFO case load_dir guards).
+        let error = load_file(&dir).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

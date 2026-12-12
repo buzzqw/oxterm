@@ -426,6 +426,14 @@ pub fn decode_secret(text: &str) -> Option<Vec<u8>> {
             bits &= (1 << count) - 1;
         }
     }
+    // Reject truncated/non-canonical secrets: valid unpadded Base32 lengths
+    // mod 8 are {0, 2, 4, 5, 7}, leaving {0, 2, 4, 1, 3} leftover bits. A
+    // leftover of {5, 6, 7} bits (length mod 8 in {1, 3, 6}) cannot encode
+    // whole bytes, and any non-zero leftover bits are padding that a
+    // canonical encoder would have emitted in a further character.
+    if matches!(count, 5..=7) || bits != 0 {
+        return None;
+    }
     (!bytes.is_empty()).then_some(bytes)
 }
 
@@ -695,6 +703,40 @@ mod tests {
         assert_eq!(decode_secret("gezdgnbv==").unwrap(), b"12345");
         assert!(decode_secret("not base32!").is_none());
         assert!(decode_secret("").is_none());
+    }
+
+    #[test]
+    fn canonical_secrets_still_decode() {
+        // RFC 6238 SHA-1 key (20 bytes) and other whole-quantum lengths.
+        assert_eq!(
+            decode_secret("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap(),
+            b"12345678901234567890"
+        );
+        assert_eq!(decode_secret("GE").unwrap(), b"1");
+        assert_eq!(decode_secret("GEZA").unwrap(), b"12");
+        assert_eq!(decode_secret("GEZDG").unwrap(), b"123");
+        assert_eq!(decode_secret("GEZDGNA").unwrap(), b"1234");
+    }
+
+    #[test]
+    fn truncated_and_invalid_length_secrets_are_rejected() {
+        // 15 chars: dropping the last char of a 16-char (10-byte) secret
+        // leaves non-zero pad bits and must not silently yield a 9-byte key.
+        let full = "GEZDGNBVGY3TQOJQ";
+        assert_eq!(decode_secret(full).unwrap().len(), 10);
+        assert!(decode_secret(&full[..15]).is_none());
+        assert!(normalize_secret(&full[..15]).is_err());
+        // Lengths mod 8 in {1, 3, 6} cannot encode whole bytes.
+        for bad in ["G", "GEZDGNBVG", "GEZ", "GEZDGN"] {
+            assert!(decode_secret(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn non_zero_pad_bits_are_rejected() {
+        // "GE" ends in two zero pad bits; "GF" sets one and is not canonical.
+        assert_eq!(decode_secret("GE").unwrap(), b"1");
+        assert!(decode_secret("GF").is_none());
     }
 
     #[test]

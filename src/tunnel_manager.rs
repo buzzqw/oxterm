@@ -31,6 +31,14 @@ const COLUMN_UPTIME: u32 = 6;
 const COLUMN_KEY: u32 = 7;
 const COLUMN_TOOLTIP: u32 = 8;
 
+/// `(entries generation, live states, filter query, computed rows)`.
+type CachedRows = (
+    u64,
+    std::collections::BTreeMap<String, Status>,
+    String,
+    Vec<TunnelRow>,
+);
+
 thread_local! {
     static MANAGER: RefCell<Option<Rc<Manager>>> = const { RefCell::new(None) };
 }
@@ -51,6 +59,13 @@ struct Manager {
     delete: gtk::Button,
     edit_connection: gtk::Button,
     entries: RefCell<Vec<Entry>>,
+    /// Bumped every time `entries` is replaced by a reload, so `refresh` can
+    /// tell a fresh book from the one its cached rows were built from.
+    entries_generation: Cell<u64>,
+    /// Last computed rows keyed by `(generation, states snapshot, query)`.
+    /// The 1 s tick reuses them until one of those changes instead of
+    /// rebuilding and resorting every row each second.
+    cached_rows: RefCell<Option<CachedRows>>,
     /// The rows on screen, in store order.
     rows: RefCell<Vec<TunnelRow>>,
     log_seq: Cell<u64>,
@@ -241,6 +256,8 @@ impl Manager {
             delete,
             edit_connection,
             entries: RefCell::new(Vec::new()),
+            entries_generation: Cell::new(0),
+            cached_rows: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
             log_seq: Cell::new(0),
         });
@@ -389,7 +406,11 @@ impl Manager {
     /// Read the book and `~/.ssh/config` again, then redraw.
     fn reload(&self) {
         match load_entries() {
-            Ok(entries) => *self.entries.borrow_mut() = entries,
+            Ok(entries) => {
+                *self.entries.borrow_mut() = entries;
+                self.entries_generation
+                    .set(self.entries_generation.get() + 1);
+            }
             Err(error) => self
                 .summary
                 .set_text(&format!("Could not read the connection book: {}", error)),
@@ -401,11 +422,34 @@ impl Manager {
     /// rebuilt when the set changes, so a refresh keeps the scroll position.
     fn refresh(&self) {
         let query = self.search.text().to_string();
-        let rows: Vec<TunnelRow> =
-            connections::tunnel_rows(&self.entries.borrow(), &tunnels::snapshot())
+        let states = tunnels::snapshot();
+        let generation = self.entries_generation.get();
+        // Rebuild only when the book, the live states, or the filter changed.
+        // On a plain 1 s tick all three are usually identical, and the only
+        // cell that actually changes is the uptime text.
+        let reused = {
+            let cache = self.cached_rows.borrow();
+            cache
+                .as_ref()
+                .is_some_and(|(seen_generation, seen_states, seen_query, _)| {
+                    *seen_generation == generation && *seen_states == states && *seen_query == query
+                })
+        };
+        let rows: Vec<TunnelRow> = if reused {
+            self.cached_rows
+                .borrow()
+                .as_ref()
+                .map(|(_, _, _, rows)| rows.clone())
+                .unwrap_or_default()
+        } else {
+            let rows: Vec<TunnelRow> = connections::tunnel_rows(&self.entries.borrow(), &states)
                 .into_iter()
                 .filter(|row| row.matches(&query))
                 .collect();
+            *self.cached_rows.borrow_mut() =
+                Some((generation, states, query.clone(), rows.clone()));
+            rows
+        };
         let same = {
             let current = self.rows.borrow();
             current.len() == rows.len()
@@ -415,7 +459,19 @@ impl Manager {
                     .all(|(old, new)| old.key == new.key && old.tunnel == new.tunnel)
         };
         let now = SystemTime::now();
-        if same {
+        if same && reused {
+            // Nothing but the clock changed: update only the uptime column
+            // instead of restating every cell (tooltips included) each tick.
+            let mut index = 0;
+            self.store.foreach(|model, _, iter| {
+                if let Some(row) = rows.get(index) {
+                    let store = model.downcast_ref::<gtk::ListStore>().unwrap();
+                    store.set(iter, &[(COLUMN_UPTIME, &uptime(row, now))]);
+                }
+                index += 1;
+                false
+            });
+        } else if same {
             let mut index = 0;
             self.store.foreach(|model, _, iter| {
                 if let Some(row) = rows.get(index) {
@@ -941,7 +997,7 @@ fn tunnel_dialog(
         .iter()
         .filter(|entry| entry.connection.protocol == Protocol::Ssh)
         .collect();
-    candidates.sort_by_key(|entry| entry.connection.name.to_lowercase());
+    candidates.sort_by_cached_key(|entry| entry.connection.name.to_lowercase());
     if candidates.is_empty() {
         let dialog = gtk::MessageDialog::new(
             Some(parent),

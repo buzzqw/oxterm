@@ -4,6 +4,8 @@
 //! writes the result with an atomic write. Nothing here touches the filesystem:
 //! `diff` compares data and `render` only rewrites text.
 
+use std::collections::HashSet;
+
 use super::connections::{Book, Connection, Kind, Protocol};
 
 /// One proposed change to an ssh config block.
@@ -241,18 +243,18 @@ pub fn diff<H: SshHostInfo>(book: &Book, hosts: &[H]) -> Vec<SshSyncEntry> {
             selected: change != SyncChange::Unchanged,
         });
     }
+    // Every book alias once, lowercased: checking membership per config host
+    // used to recompute `alias_for` over the whole book each time. This covers
+    // the entries too, whose aliases all come from the same `alias_for`.
+    let book_aliases: HashSet<String> = book
+        .connections
+        .iter()
+        .filter_map(alias_for)
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
     for host in hosts {
         let alias = host.alias();
-        if alias.is_empty()
-            || book
-                .connections
-                .iter()
-                .filter_map(alias_for)
-                .any(|name| name.eq_ignore_ascii_case(alias))
-            || entries
-                .iter()
-                .any(|entry| entry.alias.eq_ignore_ascii_case(alias))
-        {
+        if alias.is_empty() || book_aliases.contains(&alias.to_ascii_lowercase()) {
             continue;
         }
         entries.push(SshSyncEntry {

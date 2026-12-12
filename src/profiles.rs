@@ -8,8 +8,13 @@ use serde_json::Value;
 
 use crate::logging::LOGGER;
 use crate::persistence::atomic_write;
+use crate::persistence::read_bounded_string;
 use crate::persistence::validate_name;
 use crate::settings::{self, Settings};
+
+/// Profile files hold only the allow-listed keys in `PROFILE_KEYS`; 1 MiB is
+/// generous and stops a corrupt/huge file being read whole at load time.
+const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 
 fn profile_dir() -> PathBuf {
     settings::config_dir().join("profiles")
@@ -140,7 +145,7 @@ pub fn load_profile(name: &str) -> Option<Value> {
     if !p.exists() {
         return None;
     }
-    match fs::read_to_string(&p) {
+    match read_bounded_string(&p, MAX_PROFILE_BYTES) {
         Ok(content) => match serde_json::from_str::<Value>(&content) {
             Ok(data) => match validate_profile(&data) {
                 Some(v) => Some(v),

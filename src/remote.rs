@@ -68,7 +68,9 @@ pub struct BrokerHandle {
 
 impl BrokerHandle {
     pub fn update_info(&self, name: &str, title: &str, cwd: &str) {
-        let _ = control_request(
+        // Fire-and-forget metadata on the GTK thread: a wedged broker must
+        // cost ~50ms, not the 5s of a request whose reply matters.
+        let _ = control_request_with_timeout(
             &self.path,
             &format!(
                 "UPDATE\t{}\t{}\t{}\t{}",
@@ -77,6 +79,7 @@ impl BrokerHandle {
                 field(title),
                 field(cwd)
             ),
+            Duration::from_millis(50),
         );
     }
 
@@ -91,7 +94,7 @@ impl BrokerHandle {
     }
 
     pub fn update_command(&self, command: &str, running: bool) {
-        let _ = control_request(
+        let _ = control_request_with_timeout(
             &self.path,
             &format!(
                 "COMMAND\t{}\t{}\t{}",
@@ -99,6 +102,7 @@ impl BrokerHandle {
                 if running { "running" } else { "last" },
                 field(command)
             ),
+            Duration::from_millis(50),
         );
     }
 
@@ -166,7 +170,11 @@ impl BrokerHandle {
     }
 
     pub fn signal(&self, signal: i32) {
-        let _ = control_request(&self.path, &format!("SIGNAL {} {}", self.id, signal));
+        let _ = control_request_with_timeout(
+            &self.path,
+            &format!("SIGNAL {} {}", self.id, signal),
+            Duration::from_millis(50),
+        );
     }
 
     /// Wake the broker so it re-reads the GUI PTY size. The broker no longer
@@ -470,8 +478,17 @@ pub fn spawn_broker(
         }
         exited_for_waiter.store(true, Ordering::Release);
     });
+    // Residual blocking, deliberately bounded: `spawn_broker` is synchronous
+    // and its only caller is tab creation on the GTK thread, so this wait
+    // still runs there. It used to allow ~840ms (200 tries backing off to
+    // 5ms); now it is capped at ~50ms total with 1ms polls, which is far
+    // above the usual ~1ms broker start. A broker slower than that fails the
+    // tab start instead of freezing the UI for most of a second; making the
+    // wait fully asynchronous needs a "connecting" terminal state and is
+    // left as the follow-up if slow starts show up in practice.
     let mut ready = false;
-    for attempt in 0..200 {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
         if UnixStream::connect(&path).is_ok() {
             ready = true;
             break;
@@ -484,10 +501,10 @@ pub fn spawn_broker(
             ready = true;
             break;
         }
-        // Poll tightly at first (the broker is usually ready in ~1ms) and back
-        // off afterwards instead of blocking the GUI thread for 5ms per try.
-        let delay = if attempt < 40 { 1 } else { 5 };
-        std::thread::sleep(Duration::from_millis(delay));
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
     if !ready {
         if !exited.load(Ordering::Acquire) {
@@ -589,7 +606,7 @@ pub(crate) fn peer_is_same_user(stream: &UnixStream) -> bool {
 }
 
 fn duplicate_fd(fd: RawFd) -> Result<RawFd, String> {
-    let result = unsafe { libc::fcntl(fd, libc::F_DUPFD, 5) };
+    let result = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5) };
     if result < 0 {
         Err(io::Error::last_os_error().to_string())
     } else {

@@ -5,7 +5,8 @@
 //! a host that was already awake, must not stop someone from logging in.
 
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,34 @@ use super::ssh_config;
 
 const DEFAULT_PRE_TIMEOUT: u32 = 15;
 const WOL_PORT: u16 = 9;
+/// Grace between SIGTERM and SIGKILL to the child's whole process group.
+const STOP_GRACE: Duration = Duration::from_millis(200);
+
+/// Terminate a child spawned in its own session, together with everything it
+/// started: SIGTERM to the process group, a short grace, then SIGKILL to the
+/// group (even if the leader already exited in the grace, a helper may have
+/// ignored SIGTERM), then reap the leader. As in `commands::kill_tree` the
+/// group id is the child's pid; before `setsid` runs there is no such group
+/// and `killpg` simply misses, while the direct `kill` still reaches it.
+fn kill_process_group(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    unsafe {
+        libc::killpg(pid, libc::SIGTERM);
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + STOP_GRACE;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    unsafe {
+        libc::killpg(pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 /// Parse `aa:bb:cc:dd:ee:ff` or `aa-bb-…`.
 pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
@@ -44,11 +73,23 @@ pub fn magic_packet(mac: &[u8; 6]) -> Vec<u8> {
 fn run_local(command: &str, timeout: Duration) -> Result<(), String> {
     let argv = shell_words::split(command).map_err(|_| "unbalanced quotes".to_string())?;
     let (program, args) = argv.split_first().ok_or("empty command")?;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // A new session makes the child a process-group leader, so a timeout can
+    // kill the group (see `kill_process_group`) instead of leaving helpers a
+    // pre-command spawned running after it reported done. SAFETY: `setsid` is
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run {}: {}", program, error))?;
     let deadline = Instant::now() + timeout;
@@ -60,11 +101,13 @@ fn run_local(command: &str, timeout: Duration) -> Result<(), String> {
                 thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
                 return Err(format!("{} timed out", program));
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => {
+                kill_process_group(&mut child);
+                return Err(error.to_string());
+            }
         }
     }
 }
@@ -189,6 +232,45 @@ mod tests {
         assert!(run_local("'unbalanced", Duration::from_secs(5)).is_err());
         let error = run_local("sleep 30", Duration::from_millis(100)).unwrap_err();
         assert!(error.contains("timed out"), "{}", error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_kills_helpers_in_the_childs_process_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxterm-pre-group-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("helper-pid");
+        let command = format!("sh -c 'sleep 60 & echo $! > {}; wait'", pid_file.display());
+        let error = run_local(&command, Duration::from_secs(2)).unwrap_err();
+        assert!(error.contains("timed out"), "{}", error);
+        let helper: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("helper pid written before the timeout");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // SAFETY: signal 0 only probes existence.
+            let alive = unsafe { libc::kill(helper, 0) } == 0;
+            if !alive {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(helper, libc::SIGKILL);
+                }
+                panic!("helper {helper} survived the timeout group kill");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -24,12 +24,14 @@
 //! Parsing and command execution are display-free. The GTK bar and palette
 //! integration live outside this module.
 
-use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use super::persistence;
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub const CURRENT_VERSION: u64 = 1;
@@ -79,22 +81,15 @@ impl UiConfig {
 
     /// A missing file is an empty configuration, not an error.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
+        // Bounded read: never trust a `metadata().len()` check followed by an
+        // unbounded read, which a growing file (or a FIFO) could race past.
+        let raw = match persistence::read_bounded_string(path, MAX_FILE_BYTES) {
+            Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
             }
             Err(error) => return Err(format!("cannot read {}: {}", path.display(), error)),
         };
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(format!(
-                "{} is larger than {} KiB",
-                path.display(),
-                MAX_FILE_BYTES / 1024
-            ));
-        }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
         Self::parse(&raw)
     }
 
@@ -273,11 +268,15 @@ fn required_text(
     }
 }
 
+/// Largest command output kept in memory, matching the extensions file cap.
+pub const MAX_OUTPUT_BYTES: usize = MAX_FILE_BYTES as usize;
+
 /// Run a widget or palette command with a hard timeout.
 ///
-/// Standard output is returned as-is; standard error is discarded so a failing
-/// `git` cannot fill the log or the screen. A command that exceeds `timeout` is
-/// killed and reported as an error.
+/// Standard output is returned as-is (up to [`MAX_OUTPUT_BYTES`]; more is an
+/// error, never a silent truncation); standard error is discarded so a
+/// failing `git` cannot fill the log or the screen. A command that exceeds
+/// `timeout` has its whole process group killed and is reported as an error.
 pub fn run_command(command: &str, cwd: Option<&Path>, timeout: Duration) -> Result<String, String> {
     let mut builder = Command::new("sh");
     builder
@@ -285,12 +284,27 @@ pub fn run_command(command: &str, cwd: Option<&Path>, timeout: Duration) -> Resu
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        // Its own process group, so a timeout also stops helpers the shell
+        // started that inherited stdout (the `commands.rs` pattern).
+        .process_group(0);
     if let Some(cwd) = cwd {
         builder.current_dir(cwd);
     }
     let mut child = builder.spawn().map_err(|error| error.to_string())?;
-    let mut stdout = child.stdout.take().ok_or("cannot read command output")?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("cannot read command output".to_string());
+    };
+    // Drain on a thread from the start: polling `try_wait` before reading
+    // deadlocks once the child fills the 64 KiB pipe buffer.
+    let reader = super::commands::drain_capped(stdout, MAX_OUTPUT_BYTES);
+    let kill_group = |child: &mut std::process::Child| unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -299,21 +313,28 @@ pub fn run_command(command: &str, cwd: Option<&Path>, timeout: Duration) -> Resu
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
+                // Detach, do not join: a group-escaped grandchild holding the
+                // pipe must not block this caller forever.
+                drop(reader);
                 return Err(format!("timed out after {} ms", timeout.as_millis()));
             }
             Err(error) => {
-                let _ = child.kill();
+                kill_group(&mut child);
+                drop(reader);
                 return Err(error.to_string());
             }
         }
     }
-    let mut text = String::new();
-    stdout
-        .read_to_string(&mut text)
-        .map_err(|error| error.to_string())?;
-    Ok(text)
+    let drained = reader
+        .join()
+        .map_err(|_| "cannot read command output".to_string())?;
+    if drained.truncated {
+        return Err(format!(
+            "command output exceeds the {MAX_OUTPUT_BYTES} byte limit"
+        ));
+    }
+    String::from_utf8(drained.bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -365,6 +386,19 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_file_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "oxterm-oversized-extensions-{}.json",
+            std::process::id()
+        ));
+        let oversized = vec![b'x'; MAX_FILE_BYTES as usize + 1];
+        std::fs::write(&path, oversized).unwrap();
+        let error = UiConfig::load(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(error.contains("larger"), "unexpected error: {error}");
+    }
+
+    #[test]
     fn rejects_invalid_configurations() {
         assert!(UiConfig::parse("{}").is_err());
         assert!(UiConfig::parse(r#"{"version":99}"#).is_err());
@@ -385,5 +419,23 @@ mod tests {
         assert_eq!(output, "hello");
         let error = run_command("sleep 5", None, Duration::from_millis(100)).unwrap_err();
         assert!(error.contains("timed out"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn large_output_neither_deadlocks_nor_is_silently_truncated() {
+        // ~100 KiB: past the 64 KiB pipe buffer a child blocks on unless the
+        // parent drains concurrently, but well under the output cap.
+        let started = Instant::now();
+        let output = run_command("seq 1 20000", None, Duration::from_secs(10)).unwrap();
+        assert!(output.len() > 64 * 1024, "output was {}", output.len());
+        assert!(output.ends_with("20000\n"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Past the cap: the drain keeps reading so the child finishes, then
+        // the excess is reported as an error instead of a silent truncation.
+        let started = Instant::now();
+        let error = run_command("seq 1 500000", None, Duration::from_secs(10)).unwrap_err();
+        assert!(error.contains("exceeds"), "unexpected error: {error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

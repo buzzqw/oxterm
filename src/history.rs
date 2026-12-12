@@ -20,6 +20,12 @@ pub fn history_db_path() -> PathBuf {
 const TRIM_CHECK_INTERVAL: u32 = 50;
 const TRIM_MAX_ROWS: i64 = 1_000_000;
 
+/// Largest single result cell a `:SQL` query may materialize. One huge cell
+/// (e.g. `randomblob(1e9)`) is produced by a single VM instruction, so the
+/// progress-handler deadline and the 1000-row cap never get a chance to
+/// fire; the cap is enforced on the borrowed cell before it is copied.
+const MAX_SQL_CELL_BYTES: usize = 1024 * 1024;
+
 /// A command typed at a shell prompt is one line. Program output that a
 /// multi-line paste or `/learn` imported by accident is not: it bloats the FTS
 /// index (one row reached 3.6 MB) and drowns every search result.
@@ -1019,36 +1025,7 @@ impl HistoryManager {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )
         .map_err(|e| e.to_string())?;
-        conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } => {
-                Authorization::Allow
-            }
-            _ => Authorization::Deny,
-        }))
-        .map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        conn.progress_handler(10_000, Some(move || Instant::now() >= deadline))
-            .map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(sql_stripped).map_err(|e| e.to_string())?;
-        let col_count = stmt.column_count();
-        let mut rows = Vec::new();
-        {
-            let mut query = stmt.query([]).map_err(|e| e.to_string())?;
-            while let Some(row) = query.next().map_err(|e| e.to_string())? {
-                let mut values = Vec::new();
-                for i in 0..col_count {
-                    let v = row
-                        .get::<_, rusqlite::types::Value>(i)
-                        .unwrap_or(rusqlite::types::Value::Null);
-                    values.push(rusqlite_value_to_json(v));
-                }
-                rows.push(values);
-                if rows.len() >= 1000 {
-                    break;
-                }
-            }
-        }
-        Ok(rows)
+        sql_search_on(&mut conn, sql_stripped)
     }
 
     /// Keep at most TRIM_MAX_ROWS commands. Runs on the worker's own
@@ -1254,6 +1231,62 @@ impl HistoryManager {
     }
 }
 
+/// Run a read-only `:SQL` query on `conn` under the authorizer, deadline,
+/// row and single-cell caps. Split out of `HistoryManager::sql_search` so
+/// tests can drive it against a disposable connection.
+fn sql_search_on(conn: &mut Connection, sql: &str) -> Result<Vec<Vec<Value>>, String> {
+    conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Function { function_name } => {
+            // Deny by name as hardening on top of the cell cap below: these
+            // manufacture arbitrarily large single cells in one VM step,
+            // before the progress handler can ever fire.
+            if function_name.eq_ignore_ascii_case("randomblob")
+                || function_name.eq_ignore_ascii_case("zeroblob")
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Select | AuthAction::Read { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }))
+    .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    conn.progress_handler(10_000, Some(move || Instant::now() >= deadline))
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let col_count = stmt.column_count();
+    let mut rows = Vec::new();
+    {
+        let mut query = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = query.next().map_err(|e| e.to_string())? {
+            let mut values = Vec::new();
+            for i in 0..col_count {
+                let cell = row.get_ref(i).map_err(|e| e.to_string())?;
+                let cell_len = match cell {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => bytes.len(),
+                    _ => 0,
+                };
+                if cell_len > MAX_SQL_CELL_BYTES {
+                    return Err(format!(
+                        "query result cell exceeds {MAX_SQL_CELL_BYTES} bytes"
+                    ));
+                }
+                let v =
+                    rusqlite::types::Value::try_from(cell).unwrap_or(rusqlite::types::Value::Null);
+                values.push(rusqlite_value_to_json(v));
+            }
+            rows.push(values);
+            if rows.len() >= 1000 {
+                break;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn is_read_only_sql(sql: &str) -> bool {
     let upper = sql.trim().to_uppercase();
     upper.starts_with("SELECT") || upper.starts_with("EXPLAIN")
@@ -1271,7 +1304,10 @@ fn rusqlite_value_to_json(v: rusqlite::types::Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_read_only_sql, read_git_branch, HistoryManager, MAX_COMMAND_CHARS};
+    use super::{
+        is_read_only_sql, read_git_branch, sql_search_on, HistoryManager, MAX_COMMAND_CHARS,
+        MAX_SQL_CELL_BYTES,
+    };
     use rusqlite::Connection;
     use std::fs;
     use std::sync::Mutex;
@@ -1364,6 +1400,29 @@ mod tests {
         assert!(is_read_only_sql("EXPLAIN SELECT 1"));
         assert!(!is_read_only_sql("PRAGMA table_info(commands)"));
         assert!(!is_read_only_sql("DELETE FROM commands"));
+    }
+
+    #[test]
+    fn sql_search_rejects_oversized_cells_and_blob_factories() {
+        let mut conn = Connection::open_in_memory().unwrap();
+
+        // Normal queries keep their previous shape, blobs included.
+        let rows = sql_search_on(&mut conn, "SELECT 1, 'hi', x'0102', NULL").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_i64(), Some(1));
+        assert_eq!(rows[0][1].as_str(), Some("hi"));
+        assert_eq!(rows[0][2].as_str(), Some("[1, 2]"));
+        assert!(rows[0][3].is_null());
+
+        // Blob factories are denied by the authorizer before any cell exists.
+        assert!(sql_search_on(&mut conn, "SELECT randomblob(2000000)").is_err());
+        assert!(sql_search_on(&mut conn, "SELECT zeroblob(2000000)").is_err());
+
+        // A >1 MiB cell built without those functions hits the cell cap,
+        // measured on the borrowed cell before it is copied out.
+        let oversized = format!("SELECT printf('%{}s', '')", MAX_SQL_CELL_BYTES + 1);
+        let err = sql_search_on(&mut conn, &oversized).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
     }
 
     #[test]

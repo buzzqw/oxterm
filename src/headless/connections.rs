@@ -16,6 +16,7 @@ use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1199,16 +1200,51 @@ pub fn alias_id(name: &str) -> String {
     format!("{}{}", ALIAS_ID_PREFIX, name)
 }
 
-/// A random identifier for a manual entry.
+/// Fill `bytes` with kernel randomness: `getrandom(2)` first (retrying on
+/// `EINTR`, which is the only failure expected for these arguments on Linux),
+/// then `/dev/urandom` for whatever is left. Returns false only if both fail.
+fn fill_random_bytes(bytes: &mut [u8]) -> bool {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let written = unsafe {
+            libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
+        };
+        if written > 0 {
+            filled += written as usize;
+        } else if written < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if filled == bytes.len() {
+        return true;
+    }
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes[filled..]))
+        .is_ok()
+}
+
+/// A random identifier for a manual entry: `c` plus 16 hex digits. Ids are
+/// keyring lookup keys, so they come from the kernel where possible. Only if
+/// both `getrandom` and `/dev/urandom` fail does this fall back to time, pid
+/// and a per-process counter: predictable across processes and restarts in
+/// that case, but still distinct for every call within this process.
 pub fn new_id() -> String {
+    static FALLBACK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let mut bytes = [0u8; 8];
-    let random = File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
-    if random.is_err() {
+    if !fill_random_bytes(&mut bytes) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos() as u64)
             .unwrap_or(0);
-        bytes = (nanos ^ u64::from(std::process::id()).rotate_left(32)).to_be_bytes();
+        let sequence = FALLBACK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        // The counter owns the low 32 bits outright, so fallback ids cannot
+        // collide within this process (until it wraps) whatever the clock does.
+        let mixed = (nanos as u32) ^ std::process::id().wrapping_mul(0x9e37_79b9);
+        bytes[..4].copy_from_slice(&mixed.to_be_bytes());
+        bytes[4..].copy_from_slice(&sequence.to_be_bytes()[4..]);
     }
     let hex: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
     format!("c{}", hex)
@@ -1386,15 +1422,41 @@ fn is_empty_value(value: &Value) -> bool {
 
 /// Read the book. A missing file is an empty book; a damaged one is an error,
 /// so the caller never saves over data it could not read.
+/// Largest `connections.json` read into memory. 5000 connections with the
+/// field limits in `validate` serialize far below this; the cap only stops a
+/// crafted or runaway file from being read whole before it is parsed.
+const MAX_BOOK_BYTES: usize = 16 * 1024 * 1024;
+/// Largest usage file read into memory (one small record per connection).
+const MAX_USAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Deepest group nesting `build_tree` builds. Segments past this are folded
+/// into the deepest kept level, so a crafted group like `a/a/a/...` cannot
+/// turn tree building into unbounded recursion.
+const MAX_GROUP_DEPTH: usize = 16;
+
 pub fn load_book(path: &Path) -> Result<Book, String> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Book::default());
         }
         Err(error) => return Err(format!("cannot read {}: {}", path.display(), error)),
     };
-    serde_json::from_str(&contents).map_err(|error| format!("{}: {}", path.display(), error))
+    let contents = super::commands::read_capped_string(file, MAX_BOOK_BYTES)
+        .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
+    let book: Book = serde_json::from_str(&contents)
+        .map_err(|error| format!("{}: {}", path.display(), error))?;
+    // A book this build may rewrite is capped like `upsert` caps it. A newer
+    // (read-only) book is never rejected for size: its entries are only
+    // displayed, and a future build raised the limit deliberately.
+    if !book.read_only() && book.connections.len() > MAX_CONNECTIONS {
+        return Err(format!(
+            "{}: too many connections ({}; limit {})",
+            path.display(),
+            book.connections.len(),
+            MAX_CONNECTIONS
+        ));
+    }
+    Ok(book)
 }
 
 pub fn save_book(path: &Path, book: &Book) -> Result<(), String> {
@@ -1438,6 +1500,9 @@ pub fn update_book<T>(
         .truncate(false)
         .write(true)
         .mode(0o600)
+        // A planted symlink at the lock path must fail (ELOOP) rather than
+        // redirect the flock onto some other file.
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .map_err(|error| format!("cannot open {}: {}", lock_path.display(), error))?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
@@ -1475,6 +1540,13 @@ pub fn import_into(
         return Err("that file was written by a newer Oxterm".to_string());
     }
     let mut report = ImportReport::default();
+    // Names taken so far, maintained as entries land instead of rescanning
+    // the growing book for every incoming connection.
+    let mut taken: std::collections::HashSet<String> = book
+        .connections
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
     for mut connection in incoming.connections {
         let name = connection.name.clone();
         let risky = connection.local_execution_options();
@@ -1497,12 +1569,15 @@ pub fn import_into(
         // but an imported file may contain anything in them, including a
         // secret from another manager. Import copies known fields only.
         connection.unknown.clear();
-        if book.connections.iter().any(|entry| entry.name == name) {
+        if taken.contains(&name) {
             report.skipped.push(format!("{}: the name is taken", name));
             continue;
         }
         match book.upsert(connection) {
-            Ok(()) => report.imported += 1,
+            Ok(()) => {
+                taken.insert(name);
+                report.imported += 1;
+            }
             Err(error) => report.skipped.push(format!("{}: {}", name, error)),
         }
     }
@@ -1524,7 +1599,12 @@ pub type UsageMap = HashMap<String, Usage>;
 /// Usage lives apart from the book, so a connection does not rewrite a file the
 /// user may keep under version control. Damage here only loses the recent list.
 pub fn load_usage(path: &Path) -> UsageMap {
-    fs::read_to_string(path)
+    // Bounded read, same failure mode as a damaged file: usage is only a
+    // recent-list hint, so an oversized or unreadable file loses it.
+    let Ok(file) = File::open(path) else {
+        return UsageMap::default();
+    };
+    super::commands::read_capped_string(file, MAX_USAGE_BYTES)
         .ok()
         .and_then(|contents| serde_json::from_str(&contents).ok())
         .unwrap_or_default()
@@ -1567,13 +1647,21 @@ pub struct Entry {
 
 /// The book plus every concrete host from `~/.ssh/config`.
 pub fn merge(book: &Book, hosts: &[String]) -> Vec<Entry> {
+    // One set built up front instead of a linear scan per connection/host.
+    let host_set: std::collections::HashSet<&str> = hosts.iter().map(String::as_str).collect();
+    let annotated: std::collections::HashSet<&str> = book
+        .connections
+        .iter()
+        .filter(|connection| connection.kind == Kind::Alias)
+        .map(|connection| connection.name.as_str())
+        .collect();
     let mut entries: Vec<Entry> = book
         .connections
         .iter()
         .map(|connection| {
             let origin = match connection.kind {
                 Kind::Manual => Origin::Manual,
-                Kind::Alias if hosts.contains(&connection.name) => Origin::Annotated,
+                Kind::Alias if host_set.contains(connection.name.as_str()) => Origin::Annotated,
                 Kind::Alias => Origin::Orphan,
             };
             Entry {
@@ -1583,11 +1671,7 @@ pub fn merge(book: &Book, hosts: &[String]) -> Vec<Entry> {
         })
         .collect();
     for host in hosts {
-        let annotated = book
-            .connections
-            .iter()
-            .any(|entry| entry.kind == Kind::Alias && entry.name == *host);
-        if !annotated {
+        if !annotated.contains(host.as_str()) {
             entries.push(Entry {
                 connection: Connection::alias(host),
                 origin: Origin::SshConfig,
@@ -1726,16 +1810,20 @@ struct GroupBuilder {
 
 impl GroupBuilder {
     fn insert(&mut self, path: &[&str], leaf: usize) {
-        match path.split_first() {
-            None => self.leaves.push(leaf),
-            Some((first, rest)) => {
-                self.groups
-                    .entry(first.to_lowercase())
-                    .or_insert_with(|| (first.to_string(), GroupBuilder::default()))
-                    .1
-                    .insert(rest, leaf);
+        // Iterative walk to the leaf's level, and capped at MAX_GROUP_DEPTH:
+        // neither a deep crafted group nor this walk can grow the stack.
+        let mut current = self;
+        for (depth, first) in path.iter().enumerate() {
+            if depth >= MAX_GROUP_DEPTH {
+                break;
             }
+            current = &mut current
+                .groups
+                .entry(first.to_lowercase())
+                .or_insert_with(|| (first.trim().to_string(), GroupBuilder::default()))
+                .1;
         }
+        current.leaves.push(leaf);
     }
 
     fn into_nodes(self, entries: &[Entry]) -> Vec<Node> {
@@ -2072,7 +2160,8 @@ pub fn tunnel_rows(
         .iter()
         .filter(|entry| !entry.connection.tunnels.is_empty())
         .collect();
-    sorted.sort_by_key(|entry| entry.connection.name.to_lowercase());
+    // Cached key: each name is lowercased once, not once per comparison.
+    sorted.sort_by_cached_key(|entry| entry.connection.name.to_lowercase());
     let mut rows = Vec::new();
     for entry in sorted {
         let connection = &entry.connection;
@@ -2091,13 +2180,20 @@ pub fn tunnel_rows(
             });
         }
     }
+    let saved_keys: std::collections::HashSet<String> =
+        rows.iter().map(|row| row.key.clone()).collect();
+    let names_by_id: HashMap<&str, &str> = entries
+        .iter()
+        .map(|entry| (entry.connection.id.as_str(), entry.connection.name.as_str()))
+        .collect();
     for (key, status) in states {
-        if *status == tunnels::Status::Stopped || rows.iter().any(|row| row.key == *key) {
+        if *status == tunnels::Status::Stopped || saved_keys.contains(key) {
             continue;
         }
         let id = key.split_once('\n').map(|(id, _)| id).unwrap_or(key);
-        let name = find_entry_by_id(entries, id)
-            .map(|entry| entry.connection.name.clone())
+        let name = names_by_id
+            .get(id)
+            .map(|name| (*name).to_string())
             .unwrap_or_else(|| id.to_string());
         rows.push(TunnelRow {
             key: key.clone(),
@@ -2990,6 +3086,43 @@ mod tests {
     }
 
     #[test]
+    fn crafted_deep_groups_and_oversized_books_are_capped() {
+        // A group of a thousand segments must not become a thousand nested
+        // builder frames (the old recursive insert overflowed the stack).
+        let mut deep = Connection::new_manual();
+        deep.name = "deep".into();
+        deep.group = "a/".repeat(1000) + "leaf";
+        let entries = vec![Entry {
+            connection: deep,
+            origin: Origin::Manual,
+        }];
+        let nodes = build_tree(&entries, &UsageMap::new(), "");
+        assert!(!nodes.is_empty());
+
+        let dir = temp_dir("caps");
+        let path = dir.join("connections.json");
+        let many = |version: u32| {
+            let entries: Vec<String> = (0..MAX_CONNECTIONS + 1)
+                .map(|index| {
+                    format!(r#"{{"id":"id{index}","name":"n{index}","kind":"manual","host":"h"}}"#)
+                })
+                .collect();
+            format!(
+                r#"{{"version":{version},"connections":[{}]}}"#,
+                entries.join(",")
+            )
+        };
+        fs::write(&path, many(CURRENT_VERSION)).unwrap();
+        assert!(load_book(&path).is_err(), "over the cap must be refused");
+        // The same file from a newer Oxterm stays readable (read-only).
+        fs::write(&path, many(CURRENT_VERSION + 1)).unwrap();
+        let book = load_book(&path).unwrap();
+        assert!(book.read_only());
+        assert_eq!(book.connections.len(), MAX_CONNECTIONS + 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_serializes_concurrent_writers() {
         let dir = temp_dir("lock");
         let path = dir.join("connections.json");
@@ -3006,6 +3139,20 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(load_book(&path).unwrap().connections.len(), 8);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_book_refuses_a_symlinked_lock_file() {
+        let dir = temp_dir("lock-symlink");
+        let path = dir.join("connections.json");
+        let target = dir.join("target");
+        fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, path.with_extension("lock")).unwrap();
+        let error = update_book(&path, |_| Ok(())).unwrap_err();
+        assert!(error.contains("cannot open"), "unexpected error: {error}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!path.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3354,6 +3501,9 @@ mod tests {
     fn ids_are_distinct() {
         assert_ne!(new_id(), new_id());
         assert!(new_id().starts_with('c'));
+        let id = new_id();
+        assert_eq!(id.len(), 17, "{id}");
+        assert!(id[1..].chars().all(|c| c.is_ascii_hexdigit()), "{id}");
         assert_eq!(alias_id("web"), "alias:web");
     }
 }

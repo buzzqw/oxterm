@@ -11,10 +11,14 @@ use gtk::prelude::*;
 
 use crate::headless::connection_import;
 use crate::headless::connections;
-use crate::headless::persistence::atomic_write;
+use crate::headless::persistence::{atomic_write, read_bounded_string};
 use crate::headless::ssh_config;
 use crate::headless::ssh_sync;
 use crate::window::{MainWindow, TerminalWindow};
+
+/// Largest user-chosen import file read on the GTK thread (16 MiB is far
+/// above any real connection book).
+const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Import failures used to go only to the info bar, which disappears after a
 /// few seconds: it looked as if the menu item did nothing. Keep the status
@@ -81,7 +85,7 @@ pub(crate) fn show_import_dialog(window: &MainWindow) {
     // SAFETY: `run` has returned and nothing else owns this dialog.
     unsafe { chooser.destroy() };
 
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_bounded_string(&path, MAX_IMPORT_BYTES) {
         Ok(text) => text,
         Err(error) => {
             import_problem(
@@ -204,7 +208,11 @@ pub(crate) fn show_import_dialog(window: &MainWindow) {
 /// Show the book ⇄ `~/.ssh/config` differences and apply only selected rows.
 pub(crate) fn show_ssh_sync_dialog(window: &MainWindow) {
     let path = ssh_config::default_config_path();
-    let original = std::fs::read_to_string(&path).unwrap_or_default();
+    // Same cap the headless ssh_config parser uses for this file
+    // (`MAX_CONFIG_BYTES` there is private and aliases `MAX_STREAM_BYTES`).
+    // Errors keep the old semantics: unreadable/oversized reads as empty.
+    let original = read_bounded_string(&path, crate::headless::commands::MAX_STREAM_BYTES as u64)
+        .unwrap_or_default();
     let book = match connections::load_book(&connections::book_path()) {
         Ok(book) => book,
         Err(error) => {

@@ -137,6 +137,40 @@ pub fn is_connection_uri(text: &str) -> bool {
     scheme_is_well_formed(scheme) && protocol_from_scheme(scheme).is_some()
 }
 
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` escapes. An invalid escape (a `%` not followed by two hex
+/// digits) is left literal, and `+` stays `+`: it is only a space in
+/// `application/x-www-form-urlencoded` data, not in URI userinfo/host/path.
+/// Decoded bytes that are not valid UTF-8 become U+FFFD (lossy), matching
+/// how the rest of the URI text arrived as a `String`.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                decoded.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 fn parse_port(value: &str) -> Result<u16, String> {
     value
         .parse::<u16>()
@@ -180,7 +214,9 @@ fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
 /// Examples: `ssh://user@host:2222`, `sftp://host/path`,
 /// `rdp://host:3389?user=x`, `serial:///dev/ttyUSB0?baud=115200`.
 /// Query parameters land in `options`. Any `user:pass@host` userinfo is refused
-/// with an explicit error.
+/// with an explicit error. A `#fragment` is discarded, and `%XX` escapes in
+/// the user, host, path and option values are decoded after structural
+/// splitting (so `%2F` in a path becomes `/`).
 pub fn parse(input: &str) -> Result<ConnectionUri, String> {
     let input = input.trim();
     let (scheme, rest) = input
@@ -192,6 +228,16 @@ pub fn parse(input: &str) -> Result<ConnectionUri, String> {
     let protocol = protocol_from_scheme(scheme)
         .ok_or_else(|| format!("Unsupported connection URI scheme: {}", scheme))?;
 
+    // The fragment starts at the first '#': drop it before any other split
+    // (it follows the query per RFC 3986, so a '?' inside it is not a query).
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
+
+    // All structural splitting below happens on the raw text; percent-decoding
+    // is applied only to the finished pieces. This ordering matters: a `%3A`
+    // in userinfo decodes to ':' but is not a password separator, a `%40`
+    // decodes to '@' but does not end the userinfo, and a `%23` decodes to
+    // '#' without starting a fragment. The flip side is that a decoded `%2F`
+    // in a path becomes a real '/', which is acceptable for these URIs.
     let (before_query, query) = match rest.split_once('?') {
         Some((before, query)) => (before, Some(query)),
         None => (rest, None),
@@ -208,7 +254,11 @@ pub fn parse(input: &str) -> Result<ConnectionUri, String> {
     if userinfo.is_some_and(|user| user.contains(':')) {
         return Err("Passwords in URIs are not accepted".to_string());
     }
-    let (host, port) = split_authority(hostport)?;
+    let (raw_host, port) = split_authority(hostport)?;
+    // Bracket splitting already happened inside `split_authority`; decoding
+    // the host happens now, and the empty-host check below validates the
+    // decoded value.
+    let host = percent_decode(&raw_host);
     if host.is_empty() && protocol != UriProtocol::Serial {
         return Err(format!("Missing host in URI: {}", input));
     }
@@ -224,7 +274,7 @@ pub fn parse(input: &str) -> Result<ConnectionUri, String> {
             }
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             if !key.is_empty() {
-                options.insert(key.to_string(), value.to_string());
+                options.insert(percent_decode(key), percent_decode(value));
             }
         }
     }
@@ -233,8 +283,8 @@ pub fn parse(input: &str) -> Result<ConnectionUri, String> {
         protocol,
         host,
         port,
-        user: userinfo.filter(|user| !user.is_empty()).map(str::to_string),
-        path,
+        user: userinfo.filter(|user| !user.is_empty()).map(percent_decode),
+        path: path.map(|path| percent_decode(&path)),
         options,
     })
 }
@@ -353,6 +403,67 @@ mod tests {
             let error = parse(text).unwrap_err();
             assert_eq!(error, "Passwords in URIs are not accepted");
         }
+    }
+
+    #[test]
+    fn strips_fragments_before_query_parsing() {
+        let uri = parse("ssh://host#frag").unwrap();
+        assert_eq!(uri.host, "host");
+
+        let uri = parse("ssh://host/path?x=1#frag").unwrap();
+        assert_eq!(uri.path.as_deref(), Some("/path"));
+        assert_eq!(uri.options.get("x").map(String::as_str), Some("1"));
+
+        // A '?' inside the fragment does not start a query.
+        let uri = parse("ssh://host#frag?x=1").unwrap();
+        assert_eq!(uri.host, "host");
+        assert!(uri.options.is_empty());
+    }
+
+    #[test]
+    fn percent_decodes_after_structural_splitting() {
+        // `%40` is not the userinfo separator until after the raw split.
+        let uri = parse("ssh://user%40corp@host").unwrap();
+        assert_eq!(uri.user.as_deref(), Some("user@corp"));
+        assert_eq!(uri.host, "host");
+
+        // `%3A` decodes to ':' but happens after the raw password check, so
+        // this is a user literally named "user:pass", not a password.
+        let uri = parse("ssh://user%3Apass@host").unwrap();
+        assert_eq!(uri.user.as_deref(), Some("user:pass"));
+
+        // The raw colon still means a password.
+        assert!(parse("ssh://user:pass@host").is_err());
+
+        let uri = parse("ssh://%65xample.com").unwrap();
+        assert_eq!(uri.host, "example.com");
+
+        // `%2F` in a path decodes to a real slash.
+        let uri = parse("sftp://host/a%2Fb").unwrap();
+        assert_eq!(uri.path.as_deref(), Some("/a/b"));
+
+        // Serial device paths with encoded spaces.
+        let uri = parse("serial:///dev/tty%20USB0").unwrap();
+        assert_eq!(uri.path.as_deref(), Some("/dev/tty USB0"));
+
+        // Option values (and keys), `+` stays literal, and brackets are
+        // unaffected by decoding.
+        let uri = parse("ssh://host?lab%65l=a%20b+c").unwrap();
+        assert_eq!(uri.options.get("label").map(String::as_str), Some("a b+c"));
+        let uri = parse("vnc://[::1]:5901").unwrap();
+        assert_eq!(uri.host, "::1");
+        assert_eq!(uri.port, Some(5901));
+    }
+
+    #[test]
+    fn percent_decode_leaves_invalid_escapes_and_is_lossy() {
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("a+b"), "a+b");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        // A lone 0xFF is not valid UTF-8: lossy replacement, not a panic.
+        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
     }
 
     #[test]

@@ -4860,9 +4860,17 @@ impl MainWindow {
                 };
                 match result {
                     Ok(()) => {
-                        if let (Some(term), Some(Some((path, fd)))) = (weak_term.upgrade(), reader)
-                        {
-                            term.adopt_osc133_fifo(&path, fd);
+                        // Adopt only into a live tab; if it is already gone
+                        // the reader fd has no owner and must be closed here
+                        // (the error branch below does the same).
+                        match (weak_term.upgrade(), reader) {
+                            (Some(term), Some(Some((path, fd)))) => {
+                                term.adopt_osc133_fifo(&path, fd);
+                            }
+                            (_, Some(Some((_, fd)))) => {
+                                unsafe { libc::close(fd) };
+                            }
+                            _ => {}
                         }
                         w.status_message(&format!("Moved \"{title}\" from another Oxterm"), false);
                     }
@@ -6175,7 +6183,7 @@ impl MainWindow {
                 panel.set_active_pane(Some(term.remote_id()));
             }
             panel.toggle();
-            if panel.is_visible() && !crate::headless::agent::configured(&settings().raw_data()) {
+            if panel.is_visible() && !settings().agent_configured() {
                 panel.show_setup("");
             }
         }
@@ -6187,7 +6195,7 @@ impl MainWindow {
                 panel.set_active_pane(Some(term.remote_id()));
             }
             panel.set_visible(true);
-            if !crate::headless::agent::configured(&settings().raw_data()) {
+            if !settings().agent_configured() {
                 panel.show_setup("");
             }
         }

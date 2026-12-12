@@ -720,7 +720,15 @@ fn open_pty_slave(master: RawFd) -> Result<RawFd, String> {
     if unsafe { libc::ptsname_r(master, name.as_mut_ptr(), name.len()) } != 0 {
         return Err("ptsname failed".to_string());
     }
-    let slave = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    // O_CLOEXEC: the fd is handed to the broker/child PTY explicitly (dup2 in
+    // pre_exec, which clears the flag on the target), so it must not leak
+    // into unrelated children spawned in between.
+    let slave = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
     if slave < 0 {
         Err("cannot open slave pty".to_string())
     } else {
@@ -1198,6 +1206,11 @@ mod imp {
         pub remote_command: RefCell<String>,
         pub remote_command_running: RefCell<bool>,
         pub remote_handle: RefCell<Option<crate::remote::BrokerHandle>>,
+        /// Last broker echo answer and when it was taken. `is_echo_on` runs
+        /// per keystroke; without this cache a wedged broker would stall
+        /// typing on every key (250ms query timeout each). See `is_echo_on`
+        /// for the freshness/safety tradeoff.
+        pub echo_cache: Cell<Option<(bool, Instant)>>,
         pub remote_pty: RefCell<Option<zoha_vte::Pty>>,
         pub tmux_prefix: RefCell<bool>,
         pub scroll_follow: RefCell<bool>,
@@ -2510,6 +2523,27 @@ impl TerminalBox {
         if fd < 0 {
             return;
         }
+        // Drop whatever this tab opened for itself first: removing the old
+        // source is what lets `watch_osc133_fifo` below install a watch on
+        // the adopted fd (it early-returns while a source exists, and such a
+        // source still points at the old fd), and the old fd/FIFO must not
+        // leak. Preserve the old path only in the handover/background cases
+        // where someone else still reads it, like `close_osc133_fifo`.
+        if let Some(source) = self.imp().osc133_source_id.borrow_mut().take() {
+            source.remove();
+        }
+        let old_fd = *self.imp().osc133_rfd.borrow();
+        if old_fd >= 0 && old_fd != fd {
+            unsafe { libc::close(old_fd) };
+        }
+        let old_path = self.imp().osc133_fifo_path.borrow().clone();
+        if !old_path.is_empty()
+            && old_path != path
+            && !self.imp().handed_over.get()
+            && !self.imp().background_kept.get()
+        {
+            let _ = std::fs::remove_file(&old_path);
+        }
         *self.imp().osc133_rfd.borrow_mut() = fd;
         *self.imp().osc133_fifo_path.borrow_mut() = path.to_string();
         // The adopted tab is a relay, but from the chrome's point of view it is
@@ -2652,6 +2686,7 @@ impl TerminalBox {
         };
         unsafe { libc::close(gui_slave) };
         *self.imp().remote_handle.borrow_mut() = Some(broker);
+        self.imp().echo_cache.set(None);
         Ok(child_pid)
     }
 
@@ -2943,7 +2978,11 @@ impl TerminalBox {
                 }
             });
         });
-        *self.imp().expect_handler.borrow_mut() = Some(handler);
+        // Disconnect the previous handler before replacing it, or replaced
+        // rules would keep firing alongside the new ones.
+        if let Some(old) = self.imp().expect_handler.borrow_mut().replace(handler) {
+            self.vte().disconnect(old);
+        }
         // Output can arrive before the signal is connected, and a signal can be
         // coalesced away with nothing following it: a prompt then waits forever.
         // Look a few more times while a login is likely to be in progress.
@@ -2988,6 +3027,12 @@ impl TerminalBox {
     /// Publish one event on the process-wide bus. Only the GUI thread calls
     /// this; the bus itself is thread-safe and never blocks on a subscriber.
     pub(crate) fn publish_event(&self, name: &str, extra: serde_json::Value) {
+        // Nobody listening: skip the map edits and the timestamp entirely.
+        // `extra` was still built by the caller, so hot
+        // callers (selection changes) gate on `subscriber_count()` too.
+        if crate::headless::events::bus().subscriber_count() == 0 {
+            return;
+        }
         let mut event = match extra {
             serde_json::Value::Object(map) => map,
             _ => serde_json::Map::new(),
@@ -3660,15 +3705,71 @@ impl TerminalBox {
         })
     }
 
+    /// Run a short ssh probe with a hard deadline. These probes run on a
+    /// worker thread, but without a bound a hung ssh (dead master socket,
+    /// stuck DNS) would keep `remote_stats_pending` set forever and no
+    /// stats would ever be fetched again. Killing the direct child is
+    /// enough here: ssh is the process itself, not a shell wrapping it.
+    /// Stdout is drained on a side thread so a full pipe cannot stall the
+    /// child before the deadline. `None` means spawn failed or timed out
+    /// (the child is killed and reaped either way), so callers always get
+    /// their completion callback and can clear their pending flag.
+    fn probe_output(command: &mut std::process::Command) -> Option<std::process::Output> {
+        const PROBE_DEADLINE: Duration = Duration::from_secs(10);
+        command.stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().ok()?;
+        let reader = child.stdout.take().map(|mut stdout| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + PROBE_DEADLINE;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+            }
+        };
+        let stdout = reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        Some(std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
     fn ssh_control_socket_with(args: &[String], extra: &[String]) -> Option<(String, String)> {
-        let output = std::process::Command::new("ssh")
+        let mut command = std::process::Command::new("ssh");
+        command
             .arg("-G")
             .args(extra)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+            .stderr(std::process::Stdio::null());
+        let output = Self::probe_output(&mut command)?;
         let config = String::from_utf8_lossy(&output.stdout);
         let value = |key: &str| {
             config.lines().find_map(|line| {
@@ -3717,13 +3818,12 @@ impl TerminalBox {
         };
         // Make sure the master is alive first; otherwise ssh would fall back
         // to opening a brand-new connection.
-        let alive = std::process::Command::new("ssh")
+        let mut check = std::process::Command::new("ssh");
+        check
             .args(mux_args(&["-O", "check", &host]))
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+            .stderr(std::process::Stdio::null());
+        let alive = Self::probe_output(&mut check).is_some_and(|output| output.status.success());
         if !alive {
             return String::new();
         }
@@ -3743,12 +3843,12 @@ gpu=$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperatur
 fi; fi; \
 printf '%s\\n' \"$gpu\"";
         let ssh_args = mux_args(&[&host, cmd]);
-        let output = std::process::Command::new("ssh")
+        let mut probe = std::process::Command::new("ssh");
+        probe
             .args(&ssh_args)
             .env("SSH_ASKPASS", "true")
-            .env("DISPLAY", "")
-            .output();
-        let Ok(output) = output else {
+            .env("DISPLAY", "");
+        let Some(output) = Self::probe_output(&mut probe) else {
             return String::new();
         };
         if !output.status.success() {
@@ -3840,7 +3940,23 @@ printf '%s\\n' \"$gpu\"";
 
     fn is_echo_on(&self) -> bool {
         if let Some(handle) = self.imp().remote_handle.borrow().as_ref() {
-            return handle.child_echo_on();
+            // Per-keystroke broker round-trip, cached with an asymmetric
+            // TTL: a stale `false` is safe (shadow just cleared a moment
+            // longer), so it may be served for 250ms — this is also the
+            // wedged-broker case, turning a 250ms stall per key into one
+            // per 250ms. A stale `true` could shadow password input for
+            // the few milliseconds until the next refresh, so it is only
+            // served for 100ms; a slow broker still reads as `false` on
+            // refresh (safe), exactly as before.
+            if let Some((cached, at)) = self.imp().echo_cache.get() {
+                let ttl = if cached { 100 } else { 250 };
+                if at.elapsed() < Duration::from_millis(ttl) {
+                    return cached;
+                }
+            }
+            let fresh = handle.child_echo_on();
+            self.imp().echo_cache.set(Some((fresh, Instant::now())));
+            return fresh;
         }
         let fd = *self.imp().pty_fd.borrow();
         if fd < 0 {
@@ -3914,7 +4030,7 @@ printf '%s\\n' \"$gpu\"";
     /// agent features or the preference are off, so the caller can let it reach
     /// the shell untouched.
     pub fn try_agent_prompt(&self, line: &str) -> bool {
-        if !crate::headless::agent::question_prefix_enabled(&settings().raw_data()) {
+        if !settings().agent_question_prefix_enabled() {
             return false;
         }
         let Some(prompt) = crate::headless::agent::prompt_from_line(line) else {
@@ -3939,7 +4055,7 @@ printf '%s\\n' \"$gpu\"";
     /// note. `::file.md text` targets that file; `:text` uses the default one.
     /// Returns `false` for ordinary commands so they reach the shell.
     pub fn try_note_prompt(&self, line: &str) -> bool {
-        if !crate::headless::notes_prompt::enabled(&settings().raw_data()) {
+        if !settings().notes_prefix_enabled() {
             return false;
         }
         let Some(note) = crate::headless::notes_prompt::parse(line) else {
@@ -4617,6 +4733,12 @@ printf '%s\\n' \"$gpu\"";
     fn on_selection_changed(&self, term: &zoha_vte::Terminal) {
         if settings().get_bool("auto_copy_selection") && term.has_selection() {
             term.copy_clipboard_format(Format::Text);
+        }
+        // The length is only consumed by event subscribers, and counting
+        // every character of a large selection on each pointer move is pure
+        // waste when nobody is subscribed.
+        if crate::headless::events::bus().subscriber_count() == 0 {
+            return;
         }
         let length = term
             .text_selected(Format::Text)
@@ -6392,9 +6514,7 @@ printf '%s\\n' \"$gpu\"";
         let mut shadow = entry.text().trim().to_string();
         // `?prompt` asks the agent with the context of this pane, mirroring the
         // `/command` prefix for local actions.
-        if shadow.starts_with('?')
-            && crate::headless::agent::question_prefix_enabled(&settings().raw_data())
-        {
+        if shadow.starts_with('?') && settings().agent_question_prefix_enabled() {
             if let Some(prompt) = shadow.strip_prefix('?') {
                 let prompt = prompt.trim().to_string();
                 self.hide_command_bar();
@@ -6409,7 +6529,7 @@ printf '%s\\n' \"$gpu\"";
         }
         // `:text` saves a note and `::file.md text` names the target file,
         // mirroring the same prefixes at the shell prompt.
-        if crate::headless::notes_prompt::enabled(&settings().raw_data()) {
+        if settings().notes_prefix_enabled() {
             if let Some(note) = crate::headless::notes_prompt::parse(&shadow) {
                 let (text, filename) = note.into_parts();
                 let cwd = self.get_cwd();

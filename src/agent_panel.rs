@@ -11,7 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
@@ -84,7 +84,9 @@ enum UiEvent {
 }
 
 struct Session {
-    child: Child,
+    /// `Option` so `Drop` can move the handle into a detached reaper
+    /// thread instead of blocking the main thread in `wait()`.
+    child: Option<Child>,
     writer: Sender<Value>,
     session_id: Option<String>,
     agent_name: String,
@@ -123,8 +125,17 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Kill now, reap elsewhere: `wait()` here runs on the main thread
+        // and blocks until the agent exits, freezing the UI behind a
+        // process that may ignore SIGKILL-less termination for a while.
+        // The detached thread owns the handle until the child is reaped
+        // (same pattern as the broker waiter in `remote.rs`).
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -383,7 +394,7 @@ impl AgentPanel {
                 window.set_agent_dock_visible(true);
             }
             self.root.set_reveal_child(true);
-            if agent::configured(&settings().raw_data()) {
+            if settings().agent_configured() {
                 self.setup.hide();
             }
             self.render_active();
@@ -617,15 +628,17 @@ impl AgentPanel {
             "clear" => self.clear_active(),
             "copy" => self.copy_active(),
             "agent" => {
-                let settings = settings().raw_data();
-                let command = settings
-                    .get("agent_command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let policies = agent::Policies::from_settings(&settings);
+                let command = settings().get_str("agent_command");
+                // Only the three policy keys are read from a settings tree
+                // here; build just those instead of cloning the whole tree.
+                let policies = agent::Policies::from_settings(&json!({
+                    "agent_policy_read": settings().get_str("agent_policy_read"),
+                    "agent_policy_create": settings().get_str("agent_policy_create"),
+                    "agent_policy_input": settings().get_str("agent_policy_input"),
+                }));
                 self.append_text(&format!(
                     "\nAgent: {}\nCommand: {}\nPolicy: read={} create={} input={}\n",
-                    if agent::enabled(&settings) {
+                    if settings().agent_enabled() {
                         "enabled"
                     } else {
                         "disabled"
@@ -633,7 +646,7 @@ impl AgentPanel {
                     if command.trim().is_empty() {
                         "(none)"
                     } else {
-                        command
+                        command.as_str()
                     },
                     policies.read.as_str(),
                     policies.create.as_str(),
@@ -749,14 +762,16 @@ impl AgentPanel {
 
     fn ensure_session(&self, term: &TerminalBox, first_prompt: &str) {
         let pane = term.remote_id();
-        let settings = settings().raw_data();
-        if !agent::enabled(&settings) {
+        if !settings().agent_enabled() {
             self.show_setup(first_prompt);
             return;
         }
         let mut previous: Option<Session> = None;
         let state = self.sessions.borrow_mut().get_mut(&pane).map(|session| {
-            let alive = session.child.try_wait().ok().flatten().is_none();
+            let alive = session
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_none());
             (session.ready, session.status, alive)
         });
         if let Some((ready, status, alive)) = state {
@@ -781,16 +796,14 @@ impl AgentPanel {
             previous = self.sessions.borrow_mut().remove(&pane);
         }
 
-        if !agent::configured(&settings) {
+        if !settings().agent_configured() {
             self.show_setup(first_prompt);
             return;
         }
 
         let remote_args = term.remote_session_args();
-        let remote_command = settings
-            .get("agent_remote_command")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        let remote_command = settings()
+            .get_str("agent_remote_command")
             .trim()
             .to_string();
         let use_remote = remote_args.is_some() && !remote_command.is_empty();
@@ -810,12 +823,7 @@ impl AgentPanel {
             args.push(remote_command);
             args
         } else {
-            match agent::command_argv(
-                settings
-                    .get("agent_command")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            ) {
+            match agent::command_argv(&settings().get_str("agent_command")) {
                 Ok(argv) => argv,
                 Err(error) => {
                     self.append_text(&format!("\n{}\n", error));
@@ -846,7 +854,7 @@ impl AgentPanel {
             }
         };
 
-        let servers = if !use_remote && agent::mcp_shared(&settings) {
+        let servers = if !use_remote && settings().agent_mcp_shared() {
             std::env::current_exe()
                 .ok()
                 .map(|exe| {
@@ -924,7 +932,11 @@ impl AgentPanel {
             session.queue.push(text.to_string());
             return;
         }
-        if session.child.try_wait().ok().flatten().is_some() {
+        if session
+            .child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().ok().flatten().is_some())
+        {
             // The process is gone but the reader has not reported it yet. Do
             // not write into a dead pipe: the next prompt restarts and resumes
             // the session.
@@ -957,7 +969,7 @@ impl AgentPanel {
     /// Hide the inline setup once the agent becomes configured, including when
     /// the user enables it from the Preferences window.
     fn refresh_setup(&self) {
-        if self.setup.is_visible() && agent::configured(&settings().raw_data()) {
+        if self.setup.is_visible() && settings().agent_configured() {
             self.setup.hide();
             self.update_header();
         }
@@ -1296,6 +1308,18 @@ impl AgentPanel {
         let buffer = self.view.buffer().expect("text view has a buffer");
         let mut end = buffer.end_iter();
         buffer.insert(&mut end, text);
+        // `Session::append` caps the stored transcript (drop to 250k past
+        // 300k chars), but the widget buffer was appended to without bound
+        // and only reset when the active pane changed. Apply the same cap
+        // here, deleting from the front after the insert so no iterator
+        // taken before the insert is used afterwards.
+        let count = buffer.char_count();
+        if count > 300_000 {
+            let mut start = buffer.start_iter();
+            let mut delete_end = start;
+            delete_end.forward_chars(count - 250_000);
+            buffer.delete(&mut start, &mut delete_end);
+        }
         self.scroll_to_end();
     }
 
@@ -1536,7 +1560,7 @@ fn spawn_session(
         .map_err(|error| format!("cannot start the agent reader: {}", error))?;
 
     Ok(Session {
-        child,
+        child: Some(child),
         writer,
         session_id: None,
         agent_name: String::new(),
@@ -1570,14 +1594,31 @@ fn read_agent(
     // True while the pending handshake request is `session/load` rather than
     // `session/new`.
     let mut loading = false;
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else {
-            break;
-        };
+    // Capped line reading, like the ACP probe: an agent relaying untrusted
+    // model output must not be able to make this thread buffer one endless
+    // line. An oversized line ends the session (the Closed event follows).
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let mut raw_line = String::new();
+        let read = (&mut reader)
+            .take(crate::headless::framing::MAX_JSON_LINE as u64 + 1)
+            .read_line(&mut raw_line);
+        match read {
+            Ok(0) | Err(_) => break,
+            Ok(_) if raw_line.len() > crate::headless::framing::MAX_JSON_LINE => {
+                let _ = events.unbounded_send(UiEvent::Error {
+                    pane: pane.clone(),
+                    message: "the agent sent a line that is too long".to_string(),
+                });
+                break;
+            }
+            Ok(_) => {}
+        }
+        let line = raw_line.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
             continue;
         }
-        let incoming = match acp::parse(&line) {
+        let incoming = match acp::parse(line) {
             Ok(incoming) => incoming,
             Err(error) => {
                 let _ = events.unbounded_send(UiEvent::Error {

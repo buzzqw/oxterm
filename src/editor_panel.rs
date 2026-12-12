@@ -480,7 +480,23 @@ impl EditorPanel {
     /// Load one file into the buffer. The load is not an undoable action, so
     /// Ctrl+Z never resurrects the previous document.
     pub fn open(&self, path: &Path, line: Option<u32>) -> Result<(), String> {
-        let text = std::fs::read_to_string(path)
+        // The load runs whole-file on the GTK thread, so refuse files the
+        // buffer could not handle interactively instead of freezing on them.
+        // The error goes through the same Result every other open failure
+        // (missing file, invalid UTF-8) already reports.
+        const MAX_OPEN_BYTES: u64 = 20 * 1024 * 1024;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            if metadata.len() > MAX_OPEN_BYTES {
+                return Err(format!(
+                    "{} is too large to open ({} MiB limit)",
+                    path.display(),
+                    MAX_OPEN_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+        let file =
+            std::fs::File::open(path).map_err(|error| format!("{}: {}", path.display(), error))?;
+        let text = crate::headless::commands::read_capped_string(file, MAX_OPEN_BYTES as usize)
             .map_err(|error| format!("{}: {}", path.display(), error))?;
         self.loading.set(true);
         self.buffer.begin_not_undoable_action();

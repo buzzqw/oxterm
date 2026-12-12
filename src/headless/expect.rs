@@ -62,11 +62,14 @@ impl Watcher {
             if rule.remaining == 0 {
                 continue;
             }
-            let Some(found) = rule.pattern.find(tail) else {
+            // Use the LAST match: a prompt answered earlier stays on screen, so
+            // the first match is often the old one. The key is everything up to
+            // the end of that last match — the same final prompt on screen is
+            // the same key (suppressed), while an identical prompt appearing
+            // again below earlier output has a new, longer key and fires.
+            let Some(found) = rule.pattern.find_iter(tail).last() else {
                 continue;
             };
-            // Everything up to the match: the same prompt on screen is the same
-            // text, a new prompt further down is not.
             let key = &tail[..found.end()];
             if rule.last_match.as_deref() == Some(key) {
                 continue;
@@ -108,14 +111,27 @@ mod tests {
         let mut watcher = Watcher::new(&[rule("next>", "go", 2)]);
         assert_eq!(watcher.check("a next>").len(), 1);
         assert!(!watcher.finished());
-        assert_eq!(
-            watcher.check("a next> go\nb next>").len(),
-            0,
-            "first match is unchanged"
-        );
-        assert_eq!(watcher.check("b next>").len(), 1);
+        // The last match moved below the answered prompt, so this is a new
+        // prompt even though the text of the first match is unchanged.
+        assert_eq!(watcher.check("a next> go\nb next>").len(), 1);
         assert!(watcher.finished());
         assert!(watcher.check("c next>").is_empty());
+    }
+
+    #[test]
+    fn a_prompt_repeated_below_earlier_output_fires_again_but_not_unchanged() {
+        let mut watcher = Watcher::new(&[rule("Continue\\?", "yes", 5)]);
+        assert_eq!(watcher.check("Continue?").len(), 1);
+        // Answering the prompt appends output; the prompt still on screen is
+        // now the last match at the same key, so it must not refire.
+        assert!(watcher.check("Continue? yes").is_empty());
+        // The same prompt appearing again below later output is a new prompt.
+        assert_eq!(watcher.check("Continue? yes\ndone\nContinue?").len(), 1);
+        // Unchanged at the end of the screen: still suppressed.
+        assert!(watcher.check("Continue? yes\ndone\nContinue?").is_empty());
+        assert!(watcher
+            .check("Continue? yes\ndone\nContinue? yes")
+            .is_empty());
     }
 
     #[test]

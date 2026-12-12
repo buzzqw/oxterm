@@ -27,6 +27,9 @@ const PROBE_EVERY: Duration = Duration::from_millis(250);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const ERROR_LINES: usize = 3;
+/// Cap on one stderr line kept for the log; a single line without a newline
+/// must not grow without bound.
+const MAX_ERROR_LINE: usize = 4096;
 /// Lines kept for the tunnel manager's log, across every tunnel.
 const LOG_LINES: usize = 500;
 
@@ -302,7 +305,12 @@ fn run(key: &str, spec: Spec, status: &Mutex<Status>, stop: &AtomicBool) -> Stat
     // nobody sees.
     unsafe {
         command.pre_exec(move || {
-            libc::setsid();
+            // Fail the spawn loudly if no new session was created: silently
+            // continuing would leave the child in our own group, where the
+            // group signalling in `terminate` could reach the wrong processes.
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
             if libc::getppid() != parent {
                 libc::_exit(1);
@@ -324,7 +332,8 @@ fn run(key: &str, spec: Spec, status: &Mutex<Status>, stop: &AtomicBool) -> Stat
         let errors = Arc::clone(&errors);
         let key = key.to_string();
         thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(stderr);
+            while let Some(line) = capped_line(&mut reader) {
                 log(&key, line.clone());
                 if let Ok(mut errors) = errors.lock() {
                     if errors.len() == ERROR_LINES {
@@ -388,17 +397,88 @@ fn run(key: &str, spec: Spec, status: &Mutex<Status>, stop: &AtomicBool) -> Stat
     outcome
 }
 
-fn terminate(child: &mut std::process::Child) {
+/// Read one line, keeping at most [`MAX_ERROR_LINE`] bytes of it and
+/// discarding the rest up to the newline. `BufRead::lines` would allocate a
+/// whole newline-less line however long it grew.
+fn capped_line<R: BufRead>(reader: &mut R) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut saw_any = false;
+    let mut saw_newline = false;
+    while !saw_newline {
+        let chunk = reader.fill_buf().ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let upto = chunk
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(chunk.len(), |at| at + 1);
+        saw_newline = upto <= chunk.len() && chunk[upto - 1] == b'\n';
+        let kept = upto.min(MAX_ERROR_LINE.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&chunk[..kept]);
+        reader.consume(upto);
+    }
+    if !saw_any {
+        return None;
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.len() > MAX_ERROR_LINE {
+        // Lossy replacement can widen invalid bytes past the byte cap.
+        let mut end = MAX_ERROR_LINE;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Some(text)
+}
+
+/// Signal the child's process group, but only while the child is still its
+/// leader (`getpgid(pid) == pid`). Once the leader has been reaped its pid
+/// can be recycled, and an unconditional `killpg(pid)` could then signal an
+/// unrelated group that happens to have been assigned the same id; when the
+/// leader is gone `getpgid` fails (`ESRCH`) and the group signal is skipped.
+fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
+    // SAFETY: `getpgid`/`killpg` with the child's own ids; no memory involved.
     unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        if libc::getpgid(pid) == pid {
+            libc::killpg(pid, signal);
+        }
+    }
+}
+
+fn terminate(child: &mut std::process::Child) {
+    // The child was put in its own session in `run`, so its pid is also its
+    // process-group id: signal the group, or helpers it spawned keep running
+    // (and keep the forwarded port) after `ssh` itself is gone. If the child
+    // has not finished `setsid` yet there is no such group and both calls
+    // simply miss. The group signals are guarded by `signal_group`: a leader
+    // already reaped here must not leave a bare `killpg` on a recyclable id.
+    let pid = child.id() as libc::pid_t;
+    signal_group(pid, libc::SIGTERM);
+    // SAFETY: plain pid signal to our own not-yet-reaped child.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
     }
     let deadline = Instant::now() + STOP_GRACE;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
+    // Guarded as above, but still sent after the grace: a helper that ignored
+    // SIGTERM must not be left behind while the leader is still around to
+    // vouch for the group id. (When the leader exited inside the grace it has
+    // been reaped, `getpgid` fails, and the reused-pid risk wins.)
+    signal_group(pid, libc::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -565,6 +645,63 @@ mod tests {
             format_uptime(Duration::from_secs(2 * 86400 + 4 * 3600)),
             "2d 04h"
         );
+    }
+
+    #[test]
+    fn stopping_kills_helpers_in_the_childs_process_group() {
+        let dir = std::env::temp_dir().join(format!("oxterm-tunnel-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("helper-pid");
+        let key = key("t", "group-kill");
+        start(
+            &key,
+            sh(
+                &format!("sleep 60 & echo $! > {}; wait", pid_file.display()),
+                None,
+            ),
+        );
+        wait_for(&key, |status| *status == Status::Running);
+        let helper: libc::pid_t = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = text.trim().parse() {
+                        break pid;
+                    }
+                }
+                assert!(Instant::now() < deadline, "helper pid never written");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        stop(&key);
+        wait_for(&key, |status| *status == Status::Stopped);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // SAFETY: signal 0 only probes existence.
+            let alive = unsafe { libc::kill(helper, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "helper {helper} survived the group kill"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stderr_line_is_capped_and_the_rest_of_it_discarded() {
+        use std::io::Cursor;
+        let input = format!("{}tail\nnext\n", "x".repeat(5000)).into_bytes();
+        let mut buffered = BufReader::new(Cursor::new(input));
+        let first = capped_line(&mut buffered).unwrap();
+        assert_eq!(first.len(), MAX_ERROR_LINE);
+        assert!(first.bytes().all(|byte| byte == b'x'));
+        assert_eq!(capped_line(&mut buffered).as_deref(), Some("next"));
+        assert_eq!(capped_line(&mut buffered), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,6 +81,40 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     sync_parent_directory(path)
 }
 
+/// Read `path` into memory, refusing files larger than `max_bytes`.
+///
+/// The file is read through `take(max_bytes + 1)`, so at most `max_bytes + 1`
+/// bytes are ever held: checking `metadata().len()` first would be a TOCTOU
+/// race (the file could grow between the check and the read). A file of
+/// exactly `max_bytes` bytes is accepted; anything larger is an
+/// [`std::io::ErrorKind::InvalidData`] error. Callers pick `max_bytes` from
+/// the largest file their format can legitimately produce (see the
+/// `MAX_*_BYTES` constants at the call sites); `max_bytes` is expected to be
+/// far below `u64::MAX`.
+pub fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut buffer = Vec::new();
+    (&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is larger than {} bytes", max_bytes),
+        ));
+    }
+    Ok(buffer)
+}
+
+/// [`read_bounded`] decoded as UTF-8. Invalid UTF-8 is an error, exactly as
+/// with `read_to_string`: callers that used the strict read keep its
+/// strictness, they are not silently switched to lossy decoding.
+pub fn read_bounded_string(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Flush the directory entry created by an atomic rename.
 pub fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -106,6 +140,52 @@ mod tests {
             temporary_path(dir, "settings"),
             temporary_path(dir, "settings")
         );
+    }
+
+    #[test]
+    fn bounded_reads_accept_at_limit_and_reject_over_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxterm-bounded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at_limit = dir.join("at-limit");
+        let over_limit = dir.join("over-limit");
+        std::fs::write(&at_limit, b"12345678").unwrap();
+        std::fs::write(&over_limit, b"123456789").unwrap();
+
+        assert_eq!(read_bounded(&at_limit, 8).unwrap(), b"12345678");
+        assert_eq!(read_bounded_string(&at_limit, 8).unwrap(), "12345678");
+        for read in [
+            read_bounded(&over_limit, 8).map(|_| ()),
+            read_bounded_string(&over_limit, 8).map(|_| ()),
+        ] {
+            let error = read.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("larger than 8 bytes"), "{error}");
+        }
+
+        // Invalid UTF-8: bytes are fine, the String variant stays strict.
+        let invalid = dir.join("invalid-utf8");
+        std::fs::write(&invalid, [0xff, 0xfe]).unwrap();
+        assert_eq!(read_bounded(&invalid, 8).unwrap(), [0xff, 0xfe]);
+        assert_eq!(
+            read_bounded_string(&invalid, 8).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // A missing file keeps its NotFound kind, which callers rely on.
+        assert_eq!(
+            read_bounded_string(&dir.join("missing"), 8)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

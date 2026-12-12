@@ -18,8 +18,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::paths;
 
@@ -150,14 +151,157 @@ fn purge_stale(dir: &Path) {
 
 // ── Keyring ──────────────────────────────────────────────────
 
+/// `secret-tool` talks to the user's keyring daemon; a wedged daemon must not
+/// wedge the password prompt that asked for it.
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(5);
+/// More stdout than this is not a stored secret; stop reading there.
+const MAX_KEYRING_OUTPUT: u64 = 128 * 1024;
+
+struct BoundedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+}
+
+/// Run a keyring command with a deadline and capped output. On expiry the
+/// child is killed (a direct kill is enough: `secret-tool` helpers do not
+/// outlive it holding the pipes) and the caller sees an error, never a hang.
+///
+/// Both pipes are drained on their own threads from the start (as in
+/// `commands::drain_capped`), and stdin is written on its own thread too:
+/// otherwise a child emitting more than a pipe buffer holds (64 KiB) would
+/// block until the deadline, and a large secret written before the deadline
+/// was even computed could block forever against a child that never reads.
+fn run_bounded(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<BoundedOutput, String> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot run secret-tool: {}", error))?;
+    // The deadline is fixed before any pipe I/O, stdin writing included.
+    let deadline = Instant::now() + timeout;
+    let cap = MAX_KEYRING_OUTPUT as usize;
+    let mut stdout_reader = child
+        .stdout
+        .take()
+        .map(|pipe| super::commands::drain_capped(pipe, cap));
+    let mut stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| super::commands::drain_capped(pipe, cap));
+    let mut stdin_writer = None;
+    if let Some(bytes) = input {
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cannot run secret-tool: no stdin".to_string());
+        };
+        let bytes = bytes.to_vec();
+        stdin_writer = Some(thread::spawn(move || {
+            // Dropping `stdin` at the end of the closure closes it,
+            // signalling the end of the secret.
+            stdin
+                .write_all(&bytes)
+                .map_err(|error| format!("cannot write to secret-tool: {}", error))
+        }));
+    }
+    // A failed stdin write is fatal, as it was when written inline; check it
+    // without blocking (the writer thread may be parked on a full pipe, in
+    // which case the deadline below governs and the child is killed).
+    let take_stdin_error =
+        |writer: &mut Option<thread::JoinHandle<Result<(), String>>>| match writer {
+            Some(handle) if handle.is_finished() => match writer.take().unwrap().join() {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some("cannot write to secret-tool: writer panicked".to_string()),
+            },
+            _ => None,
+        };
+    let status = loop {
+        if let Some(error) = take_stdin_error(&mut stdin_writer) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("secret-tool timed out".to_string());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("secret-tool failed: {}", error));
+            }
+        }
+    };
+    // The child has exited; its pipes close once it is gone, but a helper it
+    // spawned could in principle hold one open. Join the drain/writer threads
+    // only within the same deadline, then report a timeout rather than hang.
+    loop {
+        let readers_done = stdout_reader
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
+            && stderr_reader
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished());
+        let writer_done = stdin_writer
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished());
+        if readers_done && writer_done {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("secret-tool timed out".to_string());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(error) = take_stdin_error(&mut stdin_writer) {
+        return Err(error);
+    }
+    let empty = || super::commands::CappedOutput {
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    let stdout = stdout_reader
+        .take()
+        .map(|handle| handle.join().unwrap_or_else(|_| empty()))
+        .unwrap_or_else(empty);
+    let _stderr = stderr_reader
+        .take()
+        .map(|handle| handle.join().unwrap_or_else(|_| empty()));
+    if stdout.truncated {
+        // More output than could be a stored secret: refuse it rather than
+        // hand a truncated prefix to ssh as if it were the whole secret.
+        return Err(format!(
+            "secret-tool output exceeds the {} byte limit",
+            MAX_KEYRING_OUTPUT
+        ));
+    }
+    Ok(BoundedOutput {
+        status,
+        stdout: stdout.bytes,
+    })
+}
+
 pub fn keyring_available() -> bool {
-    Command::new("secret-tool")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+    let mut command = Command::new("secret-tool");
+    command.arg("--version");
+    run_bounded(&mut command, None, KEYRING_TIMEOUT).is_ok()
 }
 
 /// The stored password, without its line ending.
@@ -188,12 +332,9 @@ pub fn totp_code_from_secret(stored: &str) -> Option<String> {
 }
 
 fn lookup(attribute: &str, id: &str) -> Option<String> {
-    let output = Command::new("secret-tool")
-        .args(["lookup", attribute, id])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut command = Command::new("secret-tool");
+    command.args(["lookup", attribute, id]);
+    let output = run_bounded(&mut command, None, KEYRING_TIMEOUT).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -221,22 +362,10 @@ pub fn store_totp_secret(id: &str, label: &str, secret: &str) -> Result<(), Stri
 }
 
 fn store(attribute: &str, id: &str, label: &str, secret: &str) -> Result<(), String> {
-    let mut child = Command::new("secret-tool")
-        .args(["store", &format!("--label={}", label), attribute, id])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("cannot run secret-tool: {}", error))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(secret.as_bytes())
-            .map_err(|error| format!("cannot write to secret-tool: {}", error))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|error| format!("secret-tool failed: {}", error))?;
-    if status.success() {
+    let mut command = Command::new("secret-tool");
+    command.args(["store", &format!("--label={}", label), attribute, id]);
+    let output = run_bounded(&mut command, Some(secret.as_bytes()), KEYRING_TIMEOUT)?;
+    if output.status.success() {
         Ok(())
     } else {
         Err("the system keyring refused the password".to_string())
@@ -252,12 +381,9 @@ pub fn clear_totp_secret(id: &str) {
 }
 
 fn clear(attribute: &str, id: &str) {
-    let _ = Command::new("secret-tool")
-        .args(["clear", attribute, id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let mut command = Command::new("secret-tool");
+    command.args(["clear", attribute, id]);
+    let _ = run_bounded(&mut command, None, KEYRING_TIMEOUT);
 }
 
 /// Environment that makes `ssh` use the helper for this connection. It holds no
@@ -492,6 +618,65 @@ mod tests {
         );
         assert_eq!(totp_code_from_secret(&uri).unwrap().len(), 8);
         assert_ne!(totp_code_from_secret(&uri), totp_code_from_secret(secret));
+    }
+
+    #[test]
+    fn a_keyring_command_is_bounded_in_time_and_output() {
+        let mut printf = Command::new("printf");
+        printf.arg("hello");
+        let output = run_bounded(&mut printf, None, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hello");
+
+        let started = Instant::now();
+        let mut sleeper = Command::new("sh");
+        sleeper.args(["-c", "exec sleep 30"]);
+        let result = run_bounded(&mut sleeper, None, Duration::from_millis(100));
+        assert!(result.is_err(), "a hung keyring tool must not hang us");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "killed at the deadline, not after the sleep"
+        );
+    }
+
+    #[test]
+    fn output_past_a_pipe_buffer_is_drained_not_deadlocked() {
+        // More than a 64 KiB pipe buffer on both streams: without concurrent
+        // draining the child blocks until the deadline instead of finishing.
+        let started = Instant::now();
+        let mut noisy = Command::new("sh");
+        noisy.args([
+            "-c",
+            "head -c 200000 /dev/zero >&2; head -c 200000 /dev/zero",
+        ]);
+        let result = run_bounded(&mut noisy, None, Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "drained and refused at the cap, not burned to the deadline"
+        );
+        assert!(
+            result.is_err(),
+            "output over the cap is an error, not a truncated secret"
+        );
+    }
+
+    #[test]
+    fn a_large_secret_to_a_non_reading_child_still_times_out() {
+        // The stdin write runs on its own thread under the same deadline:
+        // >64 KiB to a child that never reads must not block here forever.
+        let started = Instant::now();
+        let mut sleeper = Command::new("sh");
+        sleeper.args(["-c", "exec sleep 30"]);
+        let secret = vec![b'x'; 200_000];
+        let result = run_bounded(&mut sleeper, Some(&secret), Duration::from_millis(200));
+        assert!(
+            result.is_err(),
+            "a non-reading child is killed at the deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stdin write did not block past the deadline"
+        );
     }
 
     #[test]

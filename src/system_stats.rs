@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -38,8 +39,15 @@ fn meminfo() -> (u64, u64) {
 }
 
 fn stat_cpu() -> Option<(u64, u64)> {
-    let content = fs::read_to_string("/proc/stat").ok()?;
-    let line = content.lines().next()?;
+    // Only the aggregate first line is used; read just it instead of the
+    // whole `/proc/stat` (one line per CPU) every sample.
+    let mut line = String::new();
+    BufReader::new(fs::File::open("/proc/stat").ok()?)
+        .read_line(&mut line)
+        .ok()?;
+    if line.is_empty() {
+        return None;
+    }
     let mut parts = line.split_whitespace();
     let _ = parts.next();
     let vals: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
@@ -106,6 +114,12 @@ fn snapshot() -> &'static RwLock<Snapshot> {
     })
 }
 
+/// The worker is process-lifetime by design: it starts once, samples every
+/// two seconds, and dies with the process. There is deliberately no stop
+/// path, because every caller wants the snapshot kept fresh for as long as
+/// any status bar is on screen; a stop flag with no caller would be dead
+/// code. (If a future caller needs on-demand sampling, this is the place to
+/// add the flag.)
 fn start_worker(snapshot: &'static RwLock<Snapshot>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {

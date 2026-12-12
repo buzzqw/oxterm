@@ -395,6 +395,16 @@ impl MainWindow {
 
     /// Rebuild the rows from disk. `~/.ssh/config` may have changed behind our
     /// back, and another Oxterm may have edited the book.
+    ///
+    /// Deliberately uncached: this runs after every local mutation
+    /// (`update_book` call sites reload right after saving), on panel show,
+    /// and on external-change refreshes, so a `(mtime, len)` cache for the
+    /// book/usage files would need invalidation at every one of those sites
+    /// (including other Oxterm processes) to stay obviously correct. The
+    /// read-only `~/.ssh/config` parse *is* cached in
+    /// `headless::ssh_config::hosts_from_config`, keyed by the fingerprint of
+    /// every file it read, which is where the repeated recursive re-reads
+    /// were.
     pub fn reload_connections_panel(&self) {
         let panel = self.imp().connections_panel.borrow().clone();
         let Some(panel) = panel else {
@@ -488,19 +498,48 @@ impl MainWindow {
         let stop = panel.reach_stop.clone();
         let weak = crate::SendWeak::new(self);
         std::thread::spawn(move || {
+            // Bounded parallelism: sequential probing costs up to 2 s per
+            // host, so a book with many hosts took minutes to paint. Probes
+            // run in scoped threads, eight at a time; the result set (one
+            // entry per connection id) is identical to the sequential one.
+            const MAX_CONCURRENT: usize = 8;
+            let targets: Vec<((String, u16), Vec<String>)> = targets.into_iter().collect();
             let mut results = Vec::new();
-            for ((host, port), ids) in targets {
+            for chunk in targets.chunks(MAX_CONCURRENT) {
                 if stop.load(Ordering::SeqCst) {
-                    return;
+                    // Break, don't return: the completion below must still
+                    // be posted so `finish_reachability_probe` resets
+                    // `reach_busy`. Returning here wedged it `true` forever
+                    // whenever the panel was hidden mid-probe.
+                    break;
                 }
-                let probe = reachability::probe_tcp(&host, port, 2000);
-                for id in ids {
-                    results.push((id, probe.clone()));
+                let probed: Vec<(Vec<String>, reachability::Reachability)> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|((host, port), ids)| {
+                                let host = host.clone();
+                                let ids = ids.clone();
+                                scope.spawn(move || {
+                                    (ids, reachability::probe_tcp(&host, *port, 2000))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|handle| handle.join().ok())
+                            .collect()
+                    });
+                for (ids, probe) in probed {
+                    for id in ids {
+                        results.push((id, probe.clone()));
+                    }
                 }
             }
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
+            // Always post the completion, even when stopped: it is the only
+            // place that resets `reach_busy` (it then discards the results
+            // when stopped), so an early return here wedges reachability
+            // permanently after the panel is hidden mid-probe.
             // `_local` would try to acquire the default main context on this
             // worker thread and panic; `run_on_main` posts from any thread.
             crate::run_on_main(move || {
@@ -1854,7 +1893,21 @@ impl MainWindow {
         // from the tab, so it reaches neither a command line nor the scrollback.
         let one_time = (connection.protocol == Protocol::Vnc
             && connection.vnc_server.uses_one_time_password())
-        .then(desktop::one_time_password);
+        .then(desktop::one_time_password)
+        .flatten();
+        // Without a generated password there is nothing to type at the OTP
+        // prompt: starting the tunnel anyway would run the remote script's
+        // READ_PASSWORD/x11vnc with an empty password file. Abort instead.
+        if connection.protocol == Protocol::Vnc
+            && connection.vnc_server.uses_one_time_password()
+            && one_time.is_none()
+        {
+            self.status_message(
+                "Could not generate a one-time password for the VNC server; not starting the desktop",
+                true,
+            );
+            return;
+        }
         let mut attached = connection.clone();
         if let Some(password) = &one_time {
             attached.expect.push(ExpectRule {

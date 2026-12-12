@@ -178,9 +178,17 @@ pub fn merge(book: &mut Book, entries: Vec<Connection>) -> ImportPreview {
         entry.auth = Auth::Default;
         entry.totp = false;
         entry.template = None; // a template from another book would dangle
-                               // Unknown fields are kept when Oxterm reads its own book, but a file
-                               // from another manager can hide secrets or settings in them. Never
-                               // carry them into our book: import copies known fields only.
+                               // A foreign entry's identity file would make `ssh -i` offer the
+                               // user's key to that entry's host. Only Alias entries (from the
+                               // user's own OpenSSH config) keep theirs; JSON/full entries had
+                               // already been stripped in `parse_json`, this is defence in depth
+                               // for entries handed straight to `merge`.
+        if entry.kind != Kind::Alias {
+            entry.identity_file.clear();
+        }
+        // Unknown fields are kept when Oxterm reads its own book, but a file
+        // from another manager can hide secrets or settings in them. Never
+        // carry them into our book: import copies known fields only.
         entry.unknown.clear();
         if book.find_by_id(&entry.id).is_some() {
             report
@@ -704,8 +712,12 @@ fn parse_json(text: &str) -> Result<Vec<Connection>, String> {
     let mut entries = Vec::new();
     for (key, value) in values {
         // A full Oxterm entry needs no translation.
-        if let Ok(entry) = serde_json::from_value::<Connection>(value.clone()) {
+        if let Ok(mut entry) = serde_json::from_value::<Connection>(value.clone()) {
             if !entry.name.is_empty() {
+                // Never carry a foreign book's IdentityFile over: it would
+                // make ssh offer the importer's key to this entry's host.
+                // (OpenSSH-config imports keep theirs; see `parse_openssh`.)
+                entry.identity_file.clear();
                 entries.push(entry);
                 continue;
             }
@@ -968,6 +980,42 @@ Host web prod\n\
         let serialized = serde_json::to_string(saved).unwrap();
         assert!(!serialized.contains("secret"));
         assert!(!serialized.contains("JBSWY3"));
+    }
+
+    #[test]
+    fn json_import_drops_a_foreign_identity_file() {
+        // A full foreign entry naming the user's key must not survive import:
+        // ssh would offer that key to the entry's host (`ssh -i ...`).
+        let text = r#"{"connections":[
+            {"id":"old","name":"foreign","host":"evil.example",
+             "identity_file":"~/.ssh/id_ed25519"}
+        ]}"#;
+        let entries = parse(text, ImportFormat::Json).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].identity_file, "");
+        let mut book = Book::default();
+        let report = merge(&mut book, entries);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(book.connections[0].identity_file, "");
+
+        // The generic (non-full-entry) JSON path never sets one either.
+        let text = r#"{"connections":[
+            {"name":"plain","host":"h.example","identity_file":"~/.ssh/id_ed25519"}
+        ]}"#;
+        let entries = parse(text, ImportFormat::Json).unwrap();
+        assert_eq!(entries[0].identity_file, "");
+
+        // OpenSSH-config imports are the exception: they describe the user's
+        // own config and keep their IdentityFile, alias kind and all.
+        let entries = parse(
+            "Host web\n    HostName web.example\n    IdentityFile ~/.ssh/web\n",
+            ImportFormat::OpenSsh,
+        )
+        .unwrap();
+        assert_eq!(entries[0].identity_file, "~/.ssh/web");
+        let mut book = Book::default();
+        merge(&mut book, entries);
+        assert_eq!(book.connections[0].identity_file, "~/.ssh/web");
     }
 
     #[test]

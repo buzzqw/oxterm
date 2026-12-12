@@ -57,7 +57,28 @@ fn usable_socket_dir(candidate: PathBuf) -> Option<PathBuf> {
     Some(candidate)
 }
 
+fn symlink_leaf_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "socket directory is a symlink",
+    )
+}
+
+fn is_symlink_leaf(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn create_private_dir(path: &Path) -> io::Result<()> {
+    // A symlink planted at the predictable leaf (e.g. `/tmp/oxterm-<uid>`)
+    // must not redirect the socket directory into a directory it points to,
+    // even when that target happens to be user-owned and 0700. Reject this
+    // candidate so the caller falls through to the next one. Only the leaf
+    // is checked this way; parent components are unchanged.
+    if is_symlink_leaf(path) {
+        return Err(symlink_leaf_error());
+    }
     if path.is_dir() {
         return check_private_dir(path);
     }
@@ -77,10 +98,15 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 /// A socket directory must belong to this user and stay unreadable to others:
 /// an attacker who can write there could race or replace a master socket.
 fn check_private_dir(path: &Path) -> io::Result<()> {
-    let metadata = fs::metadata(path)?;
+    // `symlink_metadata` (lstat) rather than following the leaf: a symlink
+    // is rejected outright instead of validating whatever it points at.
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(symlink_leaf_error());
+    }
     let owned = metadata.uid() == unsafe { libc::geteuid() };
     let private = metadata.permissions().mode() & 0o077 == 0;
-    if owned && private {
+    if metadata.is_dir() && owned && private {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -132,10 +158,65 @@ pub fn tmux_prefix_byte() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn a_socket_directory_that_would_not_fit_is_refused() {
         let dir = PathBuf::from("/tmp").join("x".repeat(90));
         assert_eq!(usable_socket_dir(dir), None);
+    }
+
+    fn fresh_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!(
+            "oxterm-paths-test-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_real_private_directory_is_accepted() {
+        let dir = fresh_path("real");
+        let created = create_private_dir(&dir);
+        let again = create_private_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(created.is_ok(), "{}", created.unwrap_err());
+        assert!(again.is_ok(), "{}", again.unwrap_err());
+    }
+
+    #[test]
+    fn a_symlink_leaf_is_rejected_even_when_its_target_is_private() {
+        let base = fresh_path("symlink");
+        let target = base.with_extension("target");
+        let leaf = base;
+        create_private_dir(&target).expect("create the private target directory");
+        std::os::unix::fs::symlink(&target, &leaf).expect("plant a symlink leaf");
+
+        let result = create_private_dir(&leaf);
+        let checked = check_private_dir(&leaf);
+        let _ = fs::remove_file(&leaf);
+        let _ = fs::remove_dir_all(&target);
+        assert!(result.is_err(), "a symlink leaf must be refused");
+        assert!(checked.is_err(), "check_private_dir must refuse a symlink");
+    }
+
+    #[test]
+    fn a_wrong_mode_directory_is_rejected() {
+        let dir = fresh_path("mode");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dir)
+            .expect("create a world-readable directory");
+        // Force the mode in case the umask narrowed the builder's mode.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+            .expect("set the directory mode");
+
+        let result = create_private_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "a non-private directory must be refused");
     }
 }

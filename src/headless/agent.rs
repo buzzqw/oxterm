@@ -396,7 +396,10 @@ pub fn append_audit(path: &Path, line: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // Refuse a planted symlink at the audit path (ELOOP) instead of
+        // following it and appending audit lines to an arbitrary file;
+        // `mode` alone only applies when the file is created.
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(path)?;
     writeln!(file, "{line}")?;
@@ -953,6 +956,28 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_records_refuse_a_symlinked_audit_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "oxterm-agent-audit-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("victim.log");
+        std::fs::write(&target, "untouched\n").unwrap();
+        let path = directory.join("agent-audit.log");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let error = append_audit(&path, "{\"one\":1}").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

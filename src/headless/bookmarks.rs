@@ -14,6 +14,10 @@ pub const CURRENT_VERSION: u64 = 1;
 pub const MAX_BOOKMARKS: usize = 200;
 pub const MAX_NAME: usize = 100;
 pub const MAX_PATH: usize = 4096;
+/// Largest bookmark file read into memory. A full book (200 bookmarks with
+/// the name/path limits above) serializes well under 1 MiB, so 4 MiB is
+/// generous headroom that still bounds a crafted file.
+pub const MAX_BOOKMARKS_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -45,7 +49,7 @@ pub fn bookmark_path() -> PathBuf {
 
 /// A missing file is an empty list, not an error.
 pub fn load(path: &Path) -> Result<Vec<Bookmark>, String> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match persistence::read_bounded_string(path, MAX_BOOKMARKS_BYTES) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("cannot read {}: {}", path.display(), error)),
@@ -273,6 +277,9 @@ mod tests {
         )
         .unwrap();
         assert!(load(&path).is_err());
+
+        std::fs::write(&path, vec![b'x'; (MAX_BOOKMARKS_BYTES + 1) as usize]).unwrap();
+        assert!(load(&path).unwrap_err().contains("larger than"));
         let _ = std::fs::remove_file(&path);
     }
 }

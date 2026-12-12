@@ -116,14 +116,19 @@ fn the_fixture_is_pure_protocol_plus_comments() {
 }
 
 #[test]
-fn a_full_buffer_of_junk_does_not_lose_the_next_event() {
+fn a_full_buffer_of_junk_discards_until_the_next_newline() {
     // A program that opens the FIFO and never sends a newline must not wedge
-    // the reader, and the shell must keep working once it sends whole lines.
+    // the reader. The overlong line is discarded up to and including its
+    // first newline (its suffix must never be reparsed as an event), then
+    // whole lines parse normally again.
     let mut buffer = LineBuffer::new();
     let junk = vec![b'x'; osc133::MAX_BUFFER + 1];
     assert!(buffer.push(&junk).is_empty());
     assert!(buffer.take_overflow());
-    assert_eq!(buffer.push(b"A\nCtrue\nD0\n"), vec!["A", "Ctrue", "D0"]);
+    // `A` is the suffix of the overlong line: discarded with it.
+    assert_eq!(buffer.push(b"A\nCtrue\nD0\n"), vec!["Ctrue", "D0"]);
+    // Once a newline ended the junk, later lines are intact.
+    assert_eq!(buffer.push(b"A\n"), vec!["A"]);
 }
 
 /// The prose in `docs/compatibility.md` states the limits; this keeps the

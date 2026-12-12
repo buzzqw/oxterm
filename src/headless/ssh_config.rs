@@ -6,7 +6,6 @@
 //! `Host` patterns are skipped because they are defaults, not destinations.
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,18 +26,59 @@ pub fn load_hosts() -> Vec<String> {
     hosts_from_config(&default_config_path())
 }
 
+/// `(mtime, len)` of a file or directory, `None` when it cannot be stat'ed.
+type Fingerprint = Option<(std::time::SystemTime, u64)>;
+/// One watched path plus the fingerprint its cached parse was built from.
+type WatchEntry = (PathBuf, Fingerprint);
+/// The hosts cache: root path, every watched fingerprint, parsed hosts.
+type HostsCacheEntry = (PathBuf, Vec<WatchEntry>, Vec<String>);
+
+fn fingerprint(path: &Path) -> Fingerprint {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// Largest config file read while collecting hosts. `~/.ssh/config` and its
+/// includes are text a person edits; 8 MiB (the shared stream cap) is far
+/// above any real file.
+const MAX_CONFIG_BYTES: usize = super::commands::MAX_STREAM_BYTES;
+
 /// Concrete aliases in one configuration file, including `Include` files.
+///
+/// Cached against the `(mtime, len)` fingerprint of every file read and
+/// every directory an `Include` glob scanned, so the repeated reloads of the
+/// connections panel neither re-read nor re-parse unchanged config files.
+/// Any fingerprint change (edit, creation, deletion, a new glob match) is a
+/// miss and re-parses from disk.
 pub fn hosts_from_config(path: &Path) -> Vec<String> {
+    static CACHE: Mutex<Option<HostsCacheEntry>> = Mutex::new(None);
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((root, watch, hosts)) = cache.as_ref() {
+            if root == path
+                && watch
+                    .iter()
+                    .all(|(watched, seen)| fingerprint(watched) == *seen)
+            {
+                return hosts.clone();
+            }
+        }
+    }
     let mut hosts = BTreeSet::new();
     let mut visited = BTreeSet::new();
-    parse_file(path, &mut visited, &mut hosts, 0);
-    hosts.into_iter().collect()
+    let mut watch: Vec<WatchEntry> = Vec::new();
+    parse_file(path, &mut visited, &mut hosts, &mut watch, 0);
+    let hosts: Vec<String> = hosts.into_iter().collect();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((path.to_path_buf(), watch, hosts.clone()));
+    }
+    hosts
 }
 
 fn parse_file(
     path: &Path,
     visited: &mut BTreeSet<PathBuf>,
     hosts: &mut BTreeSet<String>,
+    watch: &mut Vec<WatchEntry>,
     depth: usize,
 ) {
     // Include chains are normally shallow; the limit and the canonical-path
@@ -50,7 +90,11 @@ fn parse_file(
     if !visited.insert(canonical) {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    watch.push((path.to_path_buf(), fingerprint(path)));
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let Ok(text) = super::commands::read_capped_string(file, MAX_CONFIG_BYTES) else {
         return;
     };
     for line in text.lines() {
@@ -84,8 +128,8 @@ fn parse_file(
             }
             "include" => {
                 for pattern in &fields[1..] {
-                    for included in expand_include(pattern) {
-                        parse_file(&included, visited, hosts, depth + 1);
+                    for included in expand_include(pattern, watch) {
+                        parse_file(&included, visited, hosts, watch, depth + 1);
                     }
                 }
             }
@@ -101,7 +145,7 @@ fn is_concrete_host(pattern: &str) -> bool {
         && !pattern.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
 }
 
-fn expand_include(pattern: &str) -> Vec<PathBuf> {
+fn expand_include(pattern: &str, watch: &mut Vec<WatchEntry>) -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let mut pattern = pattern
         .replace("%d", &home.to_string_lossy())
@@ -117,12 +161,15 @@ fn expand_include(pattern: &str) -> Vec<PathBuf> {
     } else {
         home.join(".ssh").join(path)
     };
-    expand_glob(&path)
+    expand_glob(&path, watch)
 }
 
-fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
+fn expand_glob(pattern: &Path, watch: &mut Vec<WatchEntry>) -> Vec<PathBuf> {
     let text = pattern.to_string_lossy();
     if !text.contains('*') && !text.contains('?') {
+        // Watch the literal path even while it is missing, so creating it
+        // later invalidates the cache too.
+        watch.push((pattern.to_path_buf(), fingerprint(pattern)));
         return pattern
             .exists()
             .then(|| pattern.to_path_buf())
@@ -138,6 +185,9 @@ fn expand_glob(pattern: &Path) -> Vec<PathBuf> {
         let mut next = Vec::new();
         if part.contains('*') || part.contains('?') {
             for base in &current {
+                // A new glob match changes its directory's fingerprint, so the
+                // hosts cache misses and picks the new file up.
+                watch.push((base.clone(), fingerprint(base)));
                 let Ok(entries) = std::fs::read_dir(base) else {
                     continue;
                 };
@@ -339,20 +389,20 @@ pub fn effective_config(args: &[String], timeout: Duration) -> Option<String> {
         .ok()?;
     // Drain on a thread: a child blocked on a full pipe would never exit and
     // always hit the timeout.
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return None;
     };
-    let reader = thread::spawn(move || {
-        let mut output = String::new();
-        stdout.read_to_string(&mut output).map(|_| output).ok()
-    });
+    let reader = super::commands::drain_capped(stdout, super::commands::MAX_STREAM_BYTES);
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = reader.join().ok().flatten();
+                let drained = reader.join().ok();
+                let output = drained
+                    .filter(|drained| !drained.truncated)
+                    .and_then(|drained| String::from_utf8(drained.bytes).ok());
                 return output.filter(|_| status.success());
             }
             Ok(None) if Instant::now() < deadline => {
@@ -364,7 +414,9 @@ pub fn effective_config(args: &[String], timeout: Duration) -> Option<String> {
                     libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
                 }
                 let _ = child.wait();
-                let _ = reader.join();
+                // Detach, do not join: a group-escaped helper holding stdout
+                // must not keep this caller blocked forever.
+                drop(reader);
                 return None;
             }
         }
@@ -565,6 +617,27 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn hosts_cache_tracks_included_files() {
+        let dir = temp_dir();
+        let included = dir.join("more.conf");
+        std::fs::write(&included, "Host one\n").unwrap();
+        let config = dir.join("config");
+        std::fs::write(
+            &config,
+            format!("Host main\nInclude {}\n", included.display()),
+        )
+        .unwrap();
+        assert_eq!(hosts_from_config(&config), ["main", "one"]);
+        // Unchanged: served from the cache with the same result.
+        assert_eq!(hosts_from_config(&config), ["main", "one"]);
+        // Editing only the included file (different length, so the
+        // fingerprint differs however coarse the clock is) invalidates it.
+        std::fs::write(&included, "Host one two\n").unwrap();
+        assert_eq!(hosts_from_config(&config), ["main", "one", "two"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

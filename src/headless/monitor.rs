@@ -121,7 +121,9 @@ pub fn parse_disk(df: &str) -> Vec<DiskUsage> {
         }
         if let Ok(used_percent) = fields[4].trim_end_matches('%').parse::<f32>() {
             disks.push(DiskUsage {
-                mount: fields[5].to_string(),
+                // Everything after the capacity column is the mount point,
+                // which may itself contain spaces ("/media/user/My Disk").
+                mount: fields[5..].join(" "),
                 used_percent,
             });
         }
@@ -377,6 +379,19 @@ mod tests {
         let localized = "File system 1024-blocchi Usati Disponib. Capacità Montato su\n\
                          /dev/sda1 10 4 6 41% /\n";
         assert_eq!(parse_disk(localized).len(), 1);
+    }
+
+    #[test]
+    fn disk_mount_with_spaces_is_preserved() {
+        let df = "Filesystem 1024-blocks      Used Available Capacity Mounted on\n\
+                  /dev/sdb1    10240000   4194304   6045696      41% /media/user/My Disk\n";
+        assert_eq!(
+            parse_disk(df),
+            vec![DiskUsage {
+                mount: "/media/user/My Disk".to_string(),
+                used_percent: 41.0,
+            }]
+        );
     }
 
     #[test]

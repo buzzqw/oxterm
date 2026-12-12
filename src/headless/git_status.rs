@@ -58,6 +58,21 @@ fn leading_number(value: &str) -> usize {
     digits.parse().unwrap_or(0)
 }
 
+/// Bucket one porcelain XY pair: X is the index state, Y the worktree
+/// state; '.' means clean for that side. Unmerged combinations (e.g. `UU`)
+/// therefore count on both sides, exactly as ordinary type-1 lines do.
+fn count_xy(status: &mut GitStatus, xy: &str) {
+    let mut chars = xy.chars();
+    let index = chars.next().unwrap_or('.');
+    let worktree = chars.next().unwrap_or('.');
+    if index != '.' {
+        status.staged += 1;
+    }
+    if worktree != '.' {
+        status.changed += 1;
+    }
+}
+
 fn count_word(line: &str, word: &str) -> usize {
     line.split_once(word)
         .map(|(_, rest)| leading_number(rest))
@@ -75,7 +90,7 @@ pub fn parse(output: &str) -> Option<GitStatus> {
         if let Some(head) = line.strip_prefix("# branch.head ") {
             seen_branch = true;
             let name = head.trim();
-            status.branch = if name == "(detached)" {
+            status.branch = if name.starts_with("(detached") {
                 "HEAD".to_string()
             } else {
                 name.to_string()
@@ -110,24 +125,17 @@ pub fn parse(output: &str) -> Option<GitStatus> {
             status.behind = count_word(head, "behind ");
             continue;
         }
-        if let Some(rest) = line.strip_prefix("1 ") {
-            // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`; X is the index
-            // state, Y the worktree state. '.' means clean for that side.
-            let mut words = rest.split_whitespace();
-            let xy = words.next().unwrap_or("");
-            let mut chars = xy.chars();
-            let index = chars.next().unwrap_or('.');
-            let worktree = chars.next().unwrap_or('.');
-            if index != '.' {
-                status.staged += 1;
-            }
-            if worktree != '.' {
-                status.changed += 1;
-            }
+        // `1 <XY> ...` ordinary, `2 <XY> ...` rename/copy and
+        // `u <XY> ...` unmerged lines all carry the same XY pair first.
+        let tracked = line
+            .strip_prefix("1 ")
+            .or_else(|| line.strip_prefix("2 "))
+            .or_else(|| line.strip_prefix("u "));
+        if let Some(rest) = tracked {
+            let xy = rest.split_whitespace().next().unwrap_or("");
+            count_xy(&mut status, xy);
         } else if line.starts_with("? ") {
             status.untracked += 1;
-        } else if line.starts_with("u ") || line.starts_with("2 ") {
-            status.changed += 1;
         }
     }
     if seen_branch && !status.branch.is_empty() {
@@ -179,6 +187,23 @@ mod tests {
     }
 
     #[test]
+    fn rename_and_unmerged_lines_are_bucketed_by_xy() {
+        // `2 R.` is staged only (previously counted as changed), `2 RM`
+        // counts on both sides, and unmerged `u UU` mirrors the type-1
+        // unmerged handling (both sides non-dot).
+        let output = "# branch.head main\n\
+                      2 R. N... 100644 100644 100644 abc abc R100 new.txt\told.txt\n";
+        let status = parse(output).unwrap();
+        assert_eq!((status.staged, status.changed), (1, 0));
+
+        let output = "# branch.head main\n\
+                      2 RM N... 100644 100644 100644 abc abc R100 new.txt\told.txt\n\
+                      u UU N... 100644 100644 100644 100644 abc abc abc conflict.txt\n";
+        let status = parse(output).unwrap();
+        assert_eq!((status.staged, status.changed), (2, 2));
+    }
+
+    #[test]
     fn snapshot_reads_the_current_repository() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         if !root.join(".git").exists() {
@@ -192,6 +217,10 @@ mod tests {
     #[test]
     fn a_detached_head_or_plain_branch_still_makes_a_badge() {
         let status = parse("# branch.head (detached)\n").unwrap();
+        assert_eq!(status.branch, "HEAD");
+        assert_eq!(status.compact(), "HEAD");
+        // Porcelain v2 spells it `(detached from <oid>)` when the object is known.
+        let status = parse("# branch.head (detached from abc1234)\n").unwrap();
         assert_eq!(status.branch, "HEAD");
         assert_eq!(status.compact(), "HEAD");
         let old = parse("## HEAD (no branch)\n").unwrap();

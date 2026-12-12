@@ -523,6 +523,42 @@ impl Settings {
         self.data().clone()
     }
 
+    /// Targeted accessors for the checks the input hot paths run on every
+    /// line (agent `?` prefix, note `:` prefix) and on every panel toggle.
+    /// They read one key through the override-aware getters instead of
+    /// cloning the whole settings tree via [`Settings::raw_data`], and mirror
+    /// the defaults of the matching `headless` helpers exactly. Whole-tree
+    /// uses (saving a profile, the MCP policy helpers) still use `raw_data`.
+    pub fn agent_enabled(&self) -> bool {
+        self.get_bool("agent_enabled")
+    }
+
+    pub fn agent_configured(&self) -> bool {
+        self.agent_enabled() && !self.get_str("agent_command").trim().is_empty()
+    }
+
+    pub fn agent_question_prefix_enabled(&self) -> bool {
+        self.agent_enabled()
+            && self
+                .get_default("agent_question_prefix", Value::Bool(true))
+                .as_bool()
+                .unwrap_or(true)
+    }
+
+    pub fn agent_mcp_shared(&self) -> bool {
+        self.agent_enabled()
+            && self
+                .get_default("agent_mcp", Value::Bool(true))
+                .as_bool()
+                .unwrap_or(true)
+    }
+
+    pub fn notes_prefix_enabled(&self) -> bool {
+        self.get_default("note_prefix_enabled", Value::Bool(true))
+            .as_bool()
+            .unwrap_or(true)
+    }
+
     /// Theme actually in use, resolving `auto_theme` against the desktop's
     /// dark-mode preference. Falls back to `color_scheme` when the chosen
     /// light/dark theme no longer exists (for example a removed theme file).

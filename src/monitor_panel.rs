@@ -118,12 +118,16 @@ fn spawn_poll(state: &Arc<Mutex<State>>, ui: &Ui, host: String, interval: u64, o
     let shared = state.clone();
     let worker_ui = ui.clone();
     std::thread::spawn(move || loop {
+        // `pause()` is only called on dock-hide, never on window destroy, so
+        // also stop when every widget is gone (same pattern as status_bar):
+        // otherwise the worker and its SSH probes leak for the whole session.
         if stop.load(Ordering::SeqCst)
             || shared
                 .lock()
                 .expect("monitor state lock poisoned")
                 .generation
                 != generation
+            || worker_ui.upgrade().is_none()
         {
             break;
         }
@@ -147,7 +151,7 @@ fn spawn_poll(state: &Arc<Mutex<State>>, ui: &Ui, host: String, interval: u64, o
         }
         // Sleep in small slices so Stop is responsive even at 60 s intervals.
         for _ in 0..interval.saturating_mul(10) {
-            if stop.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) || worker_ui.upgrade().is_none() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));

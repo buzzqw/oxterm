@@ -46,9 +46,17 @@ const MAX_CONCURRENT: usize = 3;
 struct JobMeta {
     is_dir: bool,
     connection: Connection,
-    /// Set to stop the child process on pause/cancel.
+    /// Cancel flag of the *current* run only; replaced on every spawn so a
+    /// resume cannot revive the child paused by a previous run.
     cancel: Arc<AtomicBool>,
+    /// Incremented on every spawn; captured by the completion closure so a
+    /// stale `worker_done` (killed run finishing late) cannot complete the
+    /// run that replaced it.
+    run_generation: u64,
 }
+
+/// One `changed()` subscriber: subscription id plus its callback.
+type Listener = (u64, Rc<dyn Fn()>);
 
 /// Owns the queue, the per-job worker data and the (optional) window.
 pub(crate) struct TransferManager {
@@ -56,7 +64,10 @@ pub(crate) struct TransferManager {
     queue: Rc<RefCell<TransferQueue>>,
     meta: RefCell<HashMap<u64, JobMeta>>,
     window: RefCell<Option<Rc<TransferWindow>>>,
-    listeners: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// `(subscription id, listener)`; ids let subscribers unsubscribe instead
+    /// of accumulating one entry per browser ever opened.
+    listeners: RefCell<Vec<Listener>>,
+    next_listener_id: Cell<u64>,
 }
 
 thread_local! {
@@ -93,6 +104,7 @@ pub(crate) fn try_enqueue(
             is_dir,
             connection: connection.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
+            run_generation: 0,
         },
     );
     manager.changed();
@@ -116,9 +128,25 @@ pub(crate) fn show_transfer_queue(parent: &gtk::Window) {
     window.start_timer();
 }
 
-/// notified on every queue state change, used by the browser to reload panes.
-pub(crate) fn subscribe<F: Fn() + 'static>(listener: F) {
-    manager().listeners.borrow_mut().push(Rc::new(listener));
+/// Notified on every queue state change, used by the browser to reload panes.
+/// Returns the subscription id; the caller must pass it to [`unsubscribe`]
+/// when it goes away (e.g. a file browser window closing), otherwise the
+/// listener — typically a dead Weak-only closure — stays registered forever.
+pub(crate) fn subscribe<F: Fn() + 'static>(listener: F) -> u64 {
+    let manager = manager();
+    let id = manager.next_listener_id.get().wrapping_add(1).max(1);
+    manager.next_listener_id.set(id);
+    manager.listeners.borrow_mut().push((id, Rc::new(listener)));
+    id
+}
+
+/// Remove the listener registered by [`subscribe`]; unknown ids are ignored.
+/// Called from the file-browser window-destroy handler.
+pub(crate) fn unsubscribe(id: u64) {
+    manager()
+        .listeners
+        .borrow_mut()
+        .retain(|(existing, _)| *existing != id);
 }
 
 impl TransferManager {
@@ -128,6 +156,7 @@ impl TransferManager {
             meta: RefCell::new(HashMap::new()),
             window: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
+            next_listener_id: Cell::new(0),
         }
     }
 
@@ -137,7 +166,7 @@ impl TransferManager {
         self.refresh();
         self.schedule();
         let listeners = self.listeners.borrow().clone();
-        for listener in listeners {
+        for (_, listener) in listeners {
             listener();
         }
     }
@@ -168,8 +197,22 @@ impl TransferManager {
     /// Run one queued transfer on its own thread. All GTK access happens in the
     /// `run_on_main` closure posted when the program ends.
     fn spawn(&self, id: u64) {
-        let Some(meta) = self.meta.borrow().get(&id).cloned() else {
-            return;
+        // Fresh cancel + new run generation per spawn: pause signals the
+        // current run's flag, and clearing a shared flag (the old code) would
+        // revive the paused child and run the same destination twice.
+        let (connection, is_dir, cancel, generation) = {
+            let mut meta_map = self.meta.borrow_mut();
+            let Some(meta) = meta_map.get_mut(&id) else {
+                return;
+            };
+            meta.run_generation = meta.run_generation.wrapping_add(1);
+            meta.cancel = Arc::new(AtomicBool::new(false));
+            (
+                meta.connection.clone(),
+                meta.is_dir,
+                meta.cancel.clone(),
+                meta.run_generation,
+            )
         };
         let (from, to, upload) = {
             let queue = self.queue.borrow();
@@ -183,10 +226,6 @@ impl TransferManager {
                 job.direction == TransferDirection::Upload,
             )
         };
-        let cancel = meta.cancel.clone();
-        cancel.store(false, Ordering::SeqCst);
-        let connection = meta.connection;
-        let is_dir = meta.is_dir;
         // The Rc<RefCell<_>> is only dereferenced after hopping back to the
         // main thread; `Sendable` carries it across without touching GTK.
         let shared_queue = crate::Sendable(self.queue.clone());
@@ -197,12 +236,24 @@ impl TransferManager {
                 // Keep the shared Rc<RefCell<TransferQueue>> with the callback:
                 // it is only borrowed again once we are back on the main thread.
                 let _queue_on_main_thread = shared_queue;
-                shared_manager.worker_done(id, result);
+                shared_manager.worker_done(id, generation, result);
             });
         });
     }
 
-    fn worker_done(&self, id: u64, result: Result<(), remote_files::TransferError>) {
+    fn worker_done(
+        &self,
+        id: u64,
+        generation: u64,
+        result: Result<(), remote_files::TransferError>,
+    ) {
+        // A killed (paused) run finishing after Resume already started a new
+        // run must not complete that new run with its stale result. The
+        // pause/cancel paths already refreshed the UI, so drop it silently.
+        let current = self.meta.borrow().get(&id).map(|meta| meta.run_generation);
+        if current != Some(generation) {
+            return;
+        }
         let state = self.queue.borrow().get(id).map(|job| job.state.clone());
         // A paused job's child was killed on purpose; keep the last honest byte
         // counts and let Resume start a fresh copy.

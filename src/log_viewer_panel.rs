@@ -177,12 +177,19 @@ fn remote_script(body: &str) -> String {
 
 /// Run the remote commands for a source and concatenate their output. Each
 /// file is preceded by a `==> path <==` header, like `tail -f` does.
+/// `is_stale` reports that this load was superseded (newer Refresh/Pause/
+/// Disable): it is checked before every ssh call so a superseded load does
+/// not keep issuing up to `MAX_LOG_FILES` tail commands nobody will show.
 fn collect_remote(
     host: &str,
     source: &LogSource,
     grep: Option<&str>,
     cancel: &AtomicBool,
+    is_stale: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    if cancel.load(Ordering::SeqCst) || is_stale() {
+        return Err("interrotto".to_string());
+    }
     match source {
         LogSource::Journal(unit) => {
             let command = match unit {
@@ -215,6 +222,11 @@ fn collect_remote(
             }
             let mut output = String::new();
             for file in files {
+                if cancel.load(Ordering::SeqCst) || is_stale() {
+                    // Superseded mid-scan: `cancel` alone would miss this,
+                    // because a newer spawn owns a fresh cancel flag.
+                    return Err("interrotto".to_string());
+                }
                 let command = remote_script(&format!(
                     "tail -n 200 {} 2>/dev/null{}",
                     shell_quote(file),
@@ -266,23 +278,29 @@ fn spawn_load(
     let (generation, stop) = {
         let mut state = state.lock().expect("log viewer state lock poisoned");
         state.generation = state.generation.wrapping_add(1);
-        state.stop.store(false, Ordering::SeqCst);
+        // Fresh flag per load: clearing a shared flag would revive the
+        // previous in-flight load. Pause/Disable signal the state's current
+        // flag, and a superseded load additionally aborts via the generation
+        // check inside `collect_remote`.
+        state.stop = Arc::new(AtomicBool::new(false));
         (state.generation, state.stop.clone())
     };
     let shared = state.clone();
     let worker_ui = ui.clone();
     std::thread::spawn(move || {
-        if stop.load(Ordering::SeqCst)
-            || shared
-                .lock()
-                .expect("log viewer state lock poisoned")
-                .generation
-                != generation
-        {
+        let is_stale = || {
+            stop.load(Ordering::SeqCst)
+                || shared
+                    .lock()
+                    .expect("log viewer state lock poisoned")
+                    .generation
+                    != generation
+        };
+        if is_stale() {
             return;
         }
         let grep = remote_grep_pattern(pattern.as_ref());
-        let result = collect_remote(&host, &source, grep.as_deref(), &stop);
+        let result = collect_remote(&host, &source, grep.as_deref(), &stop, &is_stale);
         let state = shared.clone();
         let ui = worker_ui.clone();
         crate::run_on_main(move || {
