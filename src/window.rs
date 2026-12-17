@@ -4618,8 +4618,16 @@ impl MainWindow {
     fn show_move_pane_dialog(&self, panes: Vec<crate::control::ForeignPane>, remote: Vec<String>) {
         let mut known: std::collections::BTreeSet<String> =
             panes.iter().map(|pane| pane.id.clone()).collect();
+        for pane in &panes {
+            if let Some(id) = &pane.attached_session {
+                known.insert(id.clone());
+            }
+        }
         for term in self.all_terminals() {
             known.insert(term.remote_id());
+            if let Some(id) = term.attached_session() {
+                known.insert(id);
+            }
         }
         let mut detached = Vec::new();
         for line in remote {
@@ -4782,6 +4790,7 @@ impl MainWindow {
         };
         let cwd = (!cwd.is_empty()).then_some(cwd);
         let term = self.add_new_tab(cwd, None, Some(&title), Some(&title), Some(&command));
+        term.set_attached_session(Some(id));
         let weak_term = crate::SendWeak::new(&term);
         let id = id.to_string();
         let title_for_status = title.clone();
@@ -4819,6 +4828,10 @@ impl MainWindow {
         };
         let cwd = (!pane.cwd.is_empty()).then_some(pane.cwd.as_str());
         let term = self.add_new_tab(cwd, None, Some(&title), Some(&title), Some(&command));
+        // A relay pane already represents its own target session; the new
+        // relay tab points at the pane's broker but must keep hiding that
+        // underlying session from the menu.
+        term.set_attached_session(Some(pane.attached_session.as_deref().unwrap_or(&pane.id)));
         // The tab stays the same saved connection in its new home.
         if pane.connection_id.is_some() {
             term.set_connection(pane.connection_id.clone(), pane.connection_name.clone());
@@ -5110,6 +5123,9 @@ impl MainWindow {
             local_terms = self.all_terminals();
         }
         for term in local_terms {
+            if let Some(id) = term.attached_session() {
+                known.insert(id);
+            }
             let id = term.remote_id();
             if !known.insert(id.clone()) {
                 continue;
@@ -5137,6 +5153,9 @@ impl MainWindow {
             });
         }
         for pane in foreign {
+            if let Some(id) = &pane.attached_session {
+                known.insert(id.clone());
+            }
             if !known.insert(pane.id.clone()) {
                 continue;
             }

@@ -1343,6 +1343,9 @@ mod imp {
         /// Set on the tab that adopted a session from another window: closing
         /// it ends the session, as closing any other tab does.
         pub adopted: Cell<bool>,
+        /// Broker session this relay tab displays (`oxterm -a ID`), so menus
+        /// do not offer the same session again as detached.
+        pub attached_session: RefCell<Option<String>>,
         /// Set when the window was closed with "Keep Running": the broker owns
         /// the shell and its OSC 133 FIFO now, so both must outlive this tab.
         pub background_kept: Cell<bool>,
@@ -3210,6 +3213,16 @@ impl TerminalBox {
 
     pub fn remote_id(&self) -> String {
         self.imp().remote_id.borrow().clone()
+    }
+
+    /// The broker session shown by a relay tab, when it adopted one.
+    pub fn attached_session(&self) -> Option<String> {
+        self.imp().attached_session.borrow().clone()
+    }
+
+    pub fn set_attached_session(&self, id: Option<&str>) {
+        *self.imp().attached_session.borrow_mut() =
+            id.filter(|id| !id.is_empty()).map(str::to_string);
     }
 
     pub fn remote_command(&self) -> String {

@@ -1928,6 +1928,8 @@ pub(crate) struct ForeignPane {
     pub connection_id: Option<String>,
     pub connection_name: Option<String>,
     pub color_override: Option<String>,
+    /// Broker session this relay pane displays, if it adopted one.
+    pub attached_session: Option<String>,
 }
 
 /// Panes of every other running Oxterm, sorted for a stable menu.
@@ -1960,6 +1962,7 @@ pub(crate) fn foreign_panes() -> Vec<ForeignPane> {
                 connection_id: pane["connection_id"].as_str().map(str::to_string),
                 connection_name: pane["connection_name"].as_str().map(str::to_string),
                 color_override: pane["color_override"].as_str().map(str::to_string),
+                attached_session: pane["attached_session"].as_str().map(str::to_string),
             });
         }
     }
@@ -2179,6 +2182,7 @@ fn pane_info(term: &TerminalBox) -> Value {
         "connection_id": term.connection_id(),
         "connection_name": term.connection_name(),
         "color_override": term.color_override(),
+        "attached_session": term.attached_session(),
         "status": term.remote_status(),
         "app_status": term.remote_command_status(),
         "exit": term.last_exit_code(),
