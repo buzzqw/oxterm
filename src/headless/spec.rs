@@ -820,6 +820,12 @@ pub const SETTINGS: &[Setting] = &[
         "Per-color overrides for the 16 ANSI colors.",
     ),
     setting(
+        "flow_control",
+        Kind::Bool,
+        Default::Bool(false),
+        "Let Ctrl+S pause the output of a terminal and Ctrl+Q resume it. Off, Ctrl+S reaches the program; applies to new terminals.",
+    ),
+    setting(
         "show_unsafe_paste_dialog",
         Kind::Bool,
         Default::Bool(true),

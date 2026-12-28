@@ -521,6 +521,7 @@ struct GeneralPage {
     confirm_close: gtk::CheckButton,
     auto_copy: gtk::CheckButton,
     warn_paste: gtk::CheckButton,
+    flow_control: gtk::CheckButton,
     file_manager: gtk::Entry,
 }
 
@@ -643,6 +644,19 @@ fn build_general(s: &Settings, index: &Rc<FilterIndex>) -> (gtk::ScrolledWindow,
         Some("show_unsafe_paste_dialog"),
     );
 
+    let flow_control = gtk::CheckButton::new();
+    flow_control.set_active(s.get_bool("flow_control"));
+    flow_control.set_tooltip_text(Some(
+        "Ctrl+S stops the output of a terminal until Ctrl+Q, which is easy to mistake \
+         for a hang. When off, Ctrl+S reaches the program instead. Applies to new \
+         terminals, SSH included.",
+    ));
+    page.row_keyed(
+        "Pause output with Ctrl+S",
+        &flow_control,
+        Some("flow_control"),
+    );
+
     let file_manager = gtk::Entry::new();
     file_manager.set_text(&s.get_str("file_manager"));
     file_manager.set_placeholder_text(Some("auto-detect"));
@@ -665,6 +679,7 @@ fn build_general(s: &Settings, index: &Rc<FilterIndex>) -> (gtk::ScrolledWindow,
         confirm_close,
         auto_copy,
         warn_paste,
+        flow_control,
         file_manager,
     };
     (page.finish(), state)
@@ -2509,6 +2524,7 @@ impl DialogState {
             "show_unsafe_paste_dialog",
             self.general.warn_paste.is_active(),
         );
+        s.set_bool("flow_control", self.general.flow_control.is_active());
         s.set_str("file_manager", &self.general.file_manager.text());
 
         s.set_str(
@@ -2806,6 +2822,9 @@ impl DialogState {
         self.general
             .warn_paste
             .set_active(default_bool("show_unsafe_paste_dialog"));
+        self.general
+            .flow_control
+            .set_active(default_bool("flow_control"));
         self.general
             .file_manager
             .set_text(&default_str("file_manager"));

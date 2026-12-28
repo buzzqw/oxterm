@@ -1539,6 +1539,15 @@ impl DetachedWindow {
             self.toggle_fullscreen();
             return glib::Propagation::Stop;
         }
+        if self
+            .imp()
+            .terminal
+            .borrow()
+            .clone()
+            .is_some_and(|term| term.resume_if_paused(event))
+        {
+            return glib::Propagation::Stop;
+        }
         glib::Propagation::Proceed
     }
 
@@ -6056,6 +6065,12 @@ impl MainWindow {
         let key = event.keyval();
         if (ctrl && key == K::F11) || key == K::F11 {
             self.toggle_fullscreen();
+            return glib::Propagation::Stop;
+        }
+        if self
+            .current_terminal()
+            .is_some_and(|term| term.resume_if_paused(event))
+        {
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed

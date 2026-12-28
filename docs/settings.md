@@ -67,6 +67,7 @@ never written back to disk.
 | `delete_binding` | string | `escape-sequence` | Bytes sent by Delete. |
 |  |  | Values: `auto`, `escape-sequence`, `ascii-del`, `control-h` |  |
 | `custom_palette` | palette or null | `null` | Per-color overrides for the 16 ANSI colors. |
+| `flow_control` | bool | `false` | Let Ctrl+S pause the output of a terminal and Ctrl+Q resume it. Off, Ctrl+S reaches the program; applies to new terminals. |
 | `show_unsafe_paste_dialog` | bool | `true` | Warn before pasting text that contains control characters. |
 | `show_tabs` | bool | `true` | Show the tab bar. |
 | `show_menubar` | bool | `true` | Show the menu bar. |

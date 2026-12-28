@@ -1192,6 +1192,10 @@ mod imp {
         pub search_regex_btn: RefCell<Option<gtk::ToggleButton>>,
         pub hints_fixed: RefCell<Option<gtk::Fixed>>,
         pub hover_label: RefCell<Option<gtk::Label>>,
+        /// Shown when the terminal went silent after Ctrl+S.
+        pub pause_label: RefCell<Option<gtk::Label>>,
+        pub pause_watch: RefCell<crate::headless::flow_control::PauseWatch>,
+        pub pause_check_pending: Cell<bool>,
         pub vi_overlay_area: RefCell<Option<gtk::DrawingArea>>,
         pub hover_cell: Cell<Option<(i64, i64)>>,
         /// Last row and text used by the hover decoder. Mouse motion usually
@@ -1853,6 +1857,9 @@ impl TerminalBox {
             let weak = crate::SendWeak::new(self);
             let pending = Rc::new(Cell::new(false));
             vte.connect_contents_changed(move |_| {
+                if let Some(term) = weak.upgrade() {
+                    term.note_output_for_pause();
+                }
                 // Any output can shift or rewrite rows, so cached VI copy
                 // lines are no longer trustworthy.
                 if let Some(term) = weak.upgrade() {
@@ -2603,6 +2610,13 @@ impl TerminalBox {
             .map_err(|e| e.to_string())?;
         let child_master = child_pty.fd();
         let child_slave = open_pty_slave(child_master)?;
+        // Not fatal: the shell works either way, only Ctrl+S differs.
+        if let Err(error) = crate::headless::flow_control::set_flow_control(
+            child_slave,
+            settings().get_bool("flow_control"),
+        ) {
+            LOGGER.warning(&format!("flow_control_failed error={}", error));
+        }
         let gui_pty = match vte.pty_new_sync(PtyFlags::DEFAULT, None::<&gio::Cancellable>) {
             Ok(pty) => pty,
             Err(error) => {
@@ -4830,6 +4844,97 @@ printf '%s\\n' \"$gpu\"";
         crate::headless::decode::hover_tooltip(&line[begin..end], line)
     }
 
+    /// Follow the keys that reach the shell, to tell a terminal paused with
+    /// Ctrl+S from a frozen one.
+    fn watch_for_pause(&self, event: &gdk::EventKey) {
+        let imp = self.imp();
+        if event.is_modifier() || *imp.hints_active.borrow() || *imp.vi_copy_active.borrow() {
+            return;
+        }
+        let state = event.state();
+        let ctrl_only = state.contains(gdk::ModifierType::CONTROL_MASK)
+            && !state.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::MOD1_MASK);
+        let key = event.keyval();
+        if ctrl_only && (key == K::s || key == K::S) {
+            imp.pause_watch.borrow_mut().stop(Instant::now());
+            return;
+        }
+        if !imp.pause_watch.borrow().suspected() || imp.pause_check_pending.replace(true) {
+            return;
+        }
+        // Typing normally echoes at once; leave slow links time to answer.
+        let weak = crate::SendWeak::new(self);
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            let Some(term) = weak.upgrade() else {
+                return;
+            };
+            term.imp().pause_check_pending.set(false);
+            if term.imp().pause_watch.borrow().suspected() {
+                term.show_pause_label();
+            }
+        });
+    }
+
+    /// Resume a terminal paused with Ctrl+S. Ctrl+Q is also the Quit shortcut
+    /// and menu accelerators run before the terminal sees the key, so the window
+    /// asks here first: resuming must never close it.
+    pub fn resume_if_paused(&self, event: &gdk::EventKey) -> bool {
+        let state = event.state();
+        let key = event.keyval();
+        if !state.contains(gdk::ModifierType::CONTROL_MASK)
+            || state.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::MOD1_MASK)
+            || (key != K::q && key != K::Q)
+            || !self.imp().pause_watch.borrow().suspected()
+            || !self.vte().has_focus()
+        {
+            return false;
+        }
+        self.imp().pause_watch.borrow_mut().resume();
+        self.hide_pause_label();
+        self.vte().feed_child(b"\x11");
+        true
+    }
+
+    fn note_output_for_pause(&self) {
+        let imp = self.imp();
+        if !imp.pause_watch.borrow().suspected() {
+            return;
+        }
+        imp.pause_watch.borrow_mut().output(Instant::now());
+        if !imp.pause_watch.borrow().suspected() {
+            self.hide_pause_label();
+        }
+    }
+
+    fn show_pause_label(&self) {
+        if self.imp().pause_label.borrow().is_none() {
+            let Some(overlay) = self.imp().overlay.borrow().clone() else {
+                return;
+            };
+            let label = gtk::Label::new(Some(
+                "No output since Ctrl+S: the terminal may be paused. Press Ctrl+Q to resume.",
+            ));
+            label.style_context().add_class("oxterm-hover-tooltip");
+            label.set_no_show_all(true);
+            label.set_halign(gtk::Align::Center);
+            label.set_valign(gtk::Align::End);
+            label.set_margin_bottom(12);
+            label.set_line_wrap(true);
+            overlay.add_overlay(&label);
+            overlay.set_overlay_pass_through(&label, true);
+            *self.imp().pause_label.borrow_mut() = Some(label);
+        }
+        if let Some(label) = self.imp().pause_label.borrow().as_ref() {
+            label.show();
+        }
+    }
+
+    fn hide_pause_label(&self) {
+        if let Some(label) = self.imp().pause_label.borrow().as_ref() {
+            label.hide();
+        }
+    }
+
     fn ensure_hover_label(&self) -> Option<gtk::Label> {
         if let Some(label) = self.imp().hover_label.borrow().clone() {
             return Some(label);
@@ -5641,6 +5746,8 @@ printf '%s\\n' \"$gpu\"";
             *self.imp().tmux_prefix.borrow_mut() = true;
             return glib::Propagation::Stop;
         }
+
+        self.watch_for_pause(event);
 
         let idle_state = self.imp().input_shadow.borrow().is_empty()
             && self.imp().shadow_anchor.borrow().is_none()

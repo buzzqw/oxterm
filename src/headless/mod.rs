@@ -23,6 +23,7 @@ pub mod events;
 pub mod expect;
 pub mod extensions;
 pub mod file_uri;
+pub mod flow_control;
 pub mod framing;
 pub mod git_status;
 pub mod jobs;

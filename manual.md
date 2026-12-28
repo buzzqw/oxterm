@@ -1535,6 +1535,17 @@ cleanup. Run it directly with:
 cargo test --test remote_broker -- --nocapture
 ```
 
+### A terminal stops responding after Ctrl+S
+
+Its output is paused, not frozen: press `Ctrl+Q` to resume it. (`Ctrl+Q` is also
+the Quit shortcut; after `Ctrl+S`, while nothing is shown, it only resumes.) What
+you type in the meantime still reaches the program. This is the traditional terminal flow
+control. Oxterm turns it off in new terminals, and `ssh` passes that on to the
+server, so `Ctrl+S` normally reaches the program instead (in Bash it searches the
+history forward). A program or a server's startup files can still enable it;
+Oxterm then shows a reminder when you type and nothing comes back. To use flow
+control, enable **Pause output with Ctrl+S** in Preferences (`flow_control`).
+
 ### The application starts with the wrong colors or encoding
 
 Open Preferences and reapply the desired scheme or encoding. Encoding can also
