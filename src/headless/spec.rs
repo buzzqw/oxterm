@@ -1117,6 +1117,12 @@ pub const SETTINGS: &[Setting] = &[
         "Width in pixels of the connections panel; dragging its handle updates it.",
     ),
     setting(
+        "connections_probe_minutes",
+        Kind::Int { min: 0, max: 1440 },
+        Default::Int(10),
+        "Minutes between reachability checks of each host while the connections panel is visible; 0 disables them. Frequent checks can get your address banned by fail2ban and similar tools.",
+    ),
+    setting(
         "agent_show_usage",
         Kind::Bool,
         Default::Bool(true),

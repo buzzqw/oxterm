@@ -120,6 +120,7 @@ never written back to disk.
 |  |  | Values: `bottom`, `top`, `left`, `right` |  |
 | `agent_pane_share` | int (10..70) | `35` | Percentage of the window the agent pane takes; dragging its handle updates it. |
 | `connections_panel_width` | int (180..1200) | `320` | Width in pixels of the connections panel; dragging its handle updates it. |
+| `connections_probe_minutes` | int (0..1440) | `10` | Minutes between reachability checks of each host while the connections panel is visible; 0 disables them. Frequent checks can get your address banned by fail2ban and similar tools. |
 | `agent_show_usage` | bool | `true` | Show the token usage and cost the agent reports in the agent pane header. |
 | `ssh_alert_patterns` | string | `(?i)(^|[-_.])(prod|production|prd|live)([-_.]|$)` | Regex for production SSH hosts; matching tabs are highlighted. Empty disables the badge. |
 | `ssh_alert_color` | color (#rrggbb) | `#cc0000` | Colour used for the production SSH tab badge. |

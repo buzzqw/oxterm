@@ -1057,6 +1057,10 @@ connections, and the current connection's macros.
   runs inside, and the tooltip lists every tunnel with its state. **Active** next
   to the search box keeps only open connections and those with tunnels, and the
   line at the bottom sums it all up ("2 connected · 3 tunnels up · 1 failed").
+- While the panel is visible, Oxterm checks whether each host answers on its port,
+  once every `connections_probe_minutes` (10 by default, 0 disables it), and
+  **Reachable** keeps only those that did. Servers log each check as an aborted
+  login, so a short interval can get your address banned by fail2ban or similar.
 - A connection's tab keeps its name even when the remote shell sets a title, and
   the production highlight also looks at that name, since an address rarely says
   `prod`.

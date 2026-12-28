@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gtk::gdk;
 use gtk::prelude::*;
@@ -182,11 +183,14 @@ pub struct ConnectionsPanel {
     pub data: RefCell<Option<PanelData>>,
     /// Last probe per connection id, written by the worker in `connections_ui`.
     pub reach: RefCell<HashMap<String, reachability::Reachability>>,
+    /// When each host and port was last probed, kept while the panel is hidden
+    /// so that showing it again does not probe every host anew.
+    pub reach_checked: RefCell<HashMap<(String, u16), Instant>>,
     /// Timer driving the probes, removed when the panel is hidden or destroyed.
     pub reach_timer: RefCell<Option<glib::SourceId>>,
     /// Avoids overlapping batches when a probe takes longer than one interval.
     pub reach_busy: Cell<bool>,
-    /// Set when the window is gone, so an in-flight batch drops its results.
+    /// Set when the panel is hidden or gone, to cut an in-flight batch short.
     pub reach_stop: Arc<AtomicBool>,
     store: gtk::TreeStore,
     collapsed: RefCell<HashSet<String>>,
@@ -326,6 +330,7 @@ impl ConnectionsPanel {
             status,
             data: RefCell::new(None),
             reach: RefCell::new(HashMap::new()),
+            reach_checked: RefCell::new(HashMap::new()),
             reach_timer: RefCell::new(None),
             reach_busy: Cell::new(false),
             reach_stop: Arc::new(AtomicBool::new(false)),
@@ -335,7 +340,7 @@ impl ConnectionsPanel {
         }
     }
 
-    /// Stop periodic probes and make any in-flight batch drop its results.
+    /// Stop periodic probes and cut short any in-flight batch.
     pub fn stop_reachability_timer(&self) {
         if let Some(source) = self.reach_timer.borrow_mut().take() {
             source.remove();

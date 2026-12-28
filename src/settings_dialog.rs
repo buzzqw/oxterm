@@ -517,6 +517,7 @@ struct GeneralPage {
     rows: gtk::SpinButton,
     session_restore: gtk::CheckButton,
     ssh_sharing: gtk::CheckButton,
+    probe_minutes: gtk::SpinButton,
     confirm_close: gtk::CheckButton,
     auto_copy: gtk::CheckButton,
     warn_paste: gtk::CheckButton,
@@ -601,6 +602,19 @@ fn build_general(s: &Settings, index: &Rc<FilterIndex>) -> (gtk::ScrolledWindow,
         Some("ssh_connection_sharing"),
     );
 
+    let probe_minutes = gtk::SpinButton::with_range(0.0, 1440.0, 1.0);
+    probe_minutes.set_value(s.get_i64("connections_probe_minutes") as f64);
+    probe_minutes.set_tooltip_text(Some(
+        "Minutes between reachability checks of each host while the connections panel \
+         is visible (0 = never). Checking too often can get your address banned by \
+         servers running fail2ban or similar tools.",
+    ));
+    page.row_keyed(
+        "Check hosts every (minutes)",
+        &probe_minutes,
+        Some("connections_probe_minutes"),
+    );
+
     page.section("Behaviour");
     let confirm_close = gtk::CheckButton::new();
     confirm_close.set_active(s.get_bool("confirm_close"));
@@ -647,6 +661,7 @@ fn build_general(s: &Settings, index: &Rc<FilterIndex>) -> (gtk::ScrolledWindow,
         rows,
         session_restore,
         ssh_sharing,
+        probe_minutes,
         confirm_close,
         auto_copy,
         warn_paste,
@@ -2484,6 +2499,10 @@ impl DialogState {
             "ssh_connection_sharing",
             self.general.ssh_sharing.is_active(),
         );
+        s.set_i64(
+            "connections_probe_minutes",
+            self.general.probe_minutes.value() as i64,
+        );
         s.set_bool("confirm_close", self.general.confirm_close.is_active());
         s.set_bool("auto_copy_selection", self.general.auto_copy.is_active());
         s.set_bool(
@@ -2775,6 +2794,9 @@ impl DialogState {
         self.general
             .ssh_sharing
             .set_active(default_bool("ssh_connection_sharing"));
+        self.general
+            .probe_minutes
+            .set_value(default_i64("connections_probe_minutes") as f64);
         self.general
             .confirm_close
             .set_active(default_bool("confirm_close"));

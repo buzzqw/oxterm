@@ -441,9 +441,10 @@ impl MainWindow {
 
     // ── Reachability ─────────────────────────────────────────
 
-    /// Probe immediately, then every minute while the panel is visible. A
-    /// timer on the main thread snapshots the rows; the actual TCP work runs
-    /// on a worker, so DNS and connect timeouts never block the UI.
+    /// While the panel is visible, look every minute for hosts whose last probe
+    /// is older than `connections_probe_minutes`. A timer on the main thread
+    /// snapshots the rows; the actual TCP work runs on a worker, so DNS and
+    /// connect timeouts never block the UI.
     fn start_reachability_worker(&self) {
         let panel = self.imp().connections_panel.borrow().clone();
         let Some(panel) = panel else {
@@ -470,7 +471,22 @@ impl MainWindow {
         let Some(panel) = panel else {
             return;
         };
-        if !panel.root.is_visible() || panel.reach_busy.replace(true) {
+        if !panel.root.is_visible() {
+            return;
+        }
+        let interval = settings().get_i64("connections_probe_minutes").max(0) as u64;
+        panel.reachable_only.set_sensitive(interval > 0);
+        if interval == 0 {
+            panel.reachable_only.set_active(false);
+            panel.reach_checked.borrow_mut().clear();
+            let had_results = !panel.reach.borrow().is_empty();
+            if had_results {
+                panel.reach.borrow_mut().clear();
+                self.refilter_connections_panel();
+            }
+            return;
+        }
+        if panel.reach_busy.replace(true) {
             return;
         }
         // One probe per unique host: a host can appear in several groups, and
@@ -478,12 +494,19 @@ impl MainWindow {
         let mut targets: HashMap<(String, u16), Vec<String>> = HashMap::new();
         {
             let data = panel.data.borrow();
+            let checked = panel.reach_checked.borrow();
             if let Some(data) = data.as_ref() {
                 for entry in &data.entries {
                     let (host, port) = reachability::connection_target(&entry.connection);
                     if host.is_empty() {
                         continue;
                     }
+                    let target = (host, port);
+                    let elapsed = checked.get(&target).map(Instant::elapsed);
+                    if !reachability::probe_due(elapsed, interval) {
+                        continue;
+                    }
+                    let (host, port) = target;
                     targets
                         .entry((host, port))
                         .or_default()
@@ -537,9 +560,8 @@ impl MainWindow {
                 }
             }
             // Always post the completion, even when stopped: it is the only
-            // place that resets `reach_busy` (it then discards the results
-            // when stopped), so an early return here wedges reachability
-            // permanently after the panel is hidden mid-probe.
+            // place that resets `reach_busy`, so an early return here wedges
+            // reachability permanently after the panel is hidden mid-probe.
             // `_local` would try to acquire the default main context on this
             // worker thread and panic; `run_on_main` posts from any thread.
             crate::run_on_main(move || {
@@ -556,10 +578,19 @@ impl MainWindow {
             return;
         };
         panel.reach_busy.set(false);
+        // Keep what was probed even if the panel was hidden meanwhile: dropping
+        // it would probe the same hosts again as soon as the panel is back.
+        {
+            let now = Instant::now();
+            let mut checked = panel.reach_checked.borrow_mut();
+            for (_, probe) in &results {
+                checked.insert((probe.host.clone(), probe.port), now);
+            }
+        }
+        panel.reach.borrow_mut().extend(results);
         if panel.reach_stop.load(Ordering::SeqCst) {
             return;
         }
-        panel.reach.borrow_mut().extend(results);
         self.refilter_connections_panel();
     }
 
@@ -680,7 +711,7 @@ impl MainWindow {
         } else if live_only && reachable_only && shown.is_empty() {
             Some("No open and reachable connections.")
         } else if reachable_only && shown.is_empty() {
-            Some("No reachable connections yet. Hosts are probed every minute.")
+            Some("No reachable connections found by the last check.")
         } else if live_only && shown.is_empty() {
             Some("No open connections or tunnels.")
         } else {

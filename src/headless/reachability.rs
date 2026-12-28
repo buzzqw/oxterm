@@ -32,6 +32,21 @@ pub struct Reachability {
 /// The default connect timeout, used when the caller passes 0.
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 
+/// Whether a target last probed `elapsed` ago is due again.
+///
+/// Servers log every probe as an aborted login, so frequent ones can get the
+/// user's address banned by fail2ban and similar tools: a target is probed at
+/// most once per interval, however often the panel is shown. An interval of 0
+/// disables probing. The slack absorbs the jitter of the timer that asks.
+pub fn probe_due(elapsed: Option<Duration>, interval_minutes: u64) -> bool {
+    const SLACK: Duration = Duration::from_secs(5);
+    if interval_minutes == 0 {
+        return false;
+    }
+    let interval = Duration::from_secs(interval_minutes.saturating_mul(60));
+    elapsed.is_none_or(|elapsed| elapsed + SLACK >= interval)
+}
+
 /// Time left until `deadline` as seen from `now`, or `None` once the deadline
 /// has been reached or passed. Pure so the deadline arithmetic is testable
 /// without having to wait.
@@ -250,6 +265,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(connection_target(&alias), ("synas".to_string(), 22));
+    }
+
+    #[test]
+    fn probes_are_due_once_per_interval() {
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
+        assert!(probe_due(None, 10));
+        assert!(!probe_due(Some(Duration::ZERO), 10));
+        assert!(!probe_due(minutes(9), 10));
+        // A timer tick landing slightly early must not skip a whole round.
+        assert!(probe_due(Some(Duration::from_millis(599_900)), 10));
+        assert!(probe_due(minutes(10), 10));
+        // 0 turns the probes off, even for hosts never checked.
+        assert!(!probe_due(None, 0));
+        assert!(!probe_due(minutes(1000), 0));
     }
 
     #[test]
